@@ -259,6 +259,33 @@ internal static class GameEngine
         return "تشغيل مباشر (Native)";
     }
 
+    private static IEnumerable<string> SafeEnumerateFiles(string rootDir)
+    {
+        var stack = new Stack<string>();
+        stack.Push(rootDir);
+        while (stack.Count > 0)
+        {
+            string current = stack.Pop();
+            string[] subDirs = Array.Empty<string>();
+            try { subDirs = Directory.GetDirectories(current); }
+            catch { }
+
+            foreach (string sd in subDirs)
+            {
+                string dname = System.IO.Path.GetFileName(sd);
+                if (!string.IsNullOrEmpty(dname) && !dname.StartsWith(".", StringComparison.Ordinal))
+                    stack.Push(sd);
+            }
+
+            string[] files = Array.Empty<string>();
+            try { files = Directory.GetFiles(current); }
+            catch { }
+
+            foreach (string f in files)
+                yield return f;
+        }
+    }
+
     public static List<string> FindAllLaunchableCandidates(string gameDir)
     {
         var list = new List<string>();
@@ -266,15 +293,19 @@ internal static class GameEngine
         {
             if (!Directory.Exists(gameDir)) return list;
             string? selfExePath = Environment.ProcessPath;
-            var all = Directory.EnumerateFiles(gameDir, "*", SearchOption.AllDirectories)
+            var all = SafeEnumerateFiles(gameDir)
                 .Where(p =>
                 {
-                    string ext = System.IO.Path.GetExtension(p);
-                    return string.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase) ||
-                           string.Equals(ext, ".bat", StringComparison.OrdinalIgnoreCase) ||
-                           string.Equals(ext, ".cmd", StringComparison.OrdinalIgnoreCase) ||
-                           string.Equals(ext, ".py", StringComparison.OrdinalIgnoreCase) ||
-                           string.Equals(ext, ".html", StringComparison.OrdinalIgnoreCase);
+                    try
+                    {
+                        string ext = System.IO.Path.GetExtension(p);
+                        return string.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(ext, ".bat", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(ext, ".cmd", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(ext, ".py", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(ext, ".html", StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch { return false; }
                 })
                 .Where(p => string.IsNullOrWhiteSpace(selfExePath) || !string.Equals(p, selfExePath, StringComparison.OrdinalIgnoreCase))
                 .Where(p => !string.Equals(System.IO.Path.GetFileNameWithoutExtension(p), "BilhubGamesApp", StringComparison.OrdinalIgnoreCase))
@@ -486,26 +517,24 @@ internal static class GameEngine
                 {
                     if (IsSelfLauncherFolder(dir)) continue;
                     string fname = System.IO.Path.GetFileName(dir) ?? "";
-                    if (fname.StartsWith(".", StringComparison.Ordinal)) continue;
+                    if (string.IsNullOrWhiteSpace(fname) || fname.StartsWith(".", StringComparison.Ordinal)) continue;
+                    if (string.Equals(fname, "Steamworks Shared", StringComparison.OrdinalIgnoreCase)) continue;
                     if (!seen.Add(dir)) continue;
 
                     string exe = PickMainExe(dir);
-                    if (!string.IsNullOrWhiteSpace(exe) && File.Exists(exe))
-                    {
-                        string displayName = manifestNames.TryGetValue(dir, out var mName) && !string.IsNullOrWhiteSpace(mName)
-                            ? mName
-                            : fname;
+                    string displayName = manifestNames.TryGetValue(dir, out var mName) && !string.IsNullOrWhiteSpace(mName)
+                        ? mName
+                        : fname;
 
-                        result.Add(new GameEntry
-                        {
-                            Name = displayName,
-                            Path = dir,
-                            Exe = exe,
-                            EngineType = "تلقائي (Auto)",
-                            Source = "Steam",
-                            IsSteam = true
-                        });
-                    }
+                    result.Add(new GameEntry
+                    {
+                        Name = displayName,
+                        Path = dir,
+                        Exe = exe,
+                        EngineType = "تلقائي (Auto)",
+                        Source = "Steam",
+                        IsSteam = true
+                    });
                 }
             }
             catch { }
@@ -913,18 +942,18 @@ public sealed class MainForm : Form
     private readonly EventWaitHandle? _closeExistingEvent;
     private System.Windows.Forms.Timer? _closeSignalWatcher;
 
-    // Steam-inspired dark slate palette with crisp borders and zero overlapping rectangles
-    private readonly Color _bg = Color.FromArgb(14, 18, 28);
-    private readonly Color _panel = Color.FromArgb(20, 27, 41);
-    private readonly Color _card = Color.FromArgb(27, 36, 54);
-    private readonly Color _cardHover = Color.FromArgb(35, 47, 70);
-    private readonly Color _steamBlue = Color.FromArgb(26, 159, 255);
-    private readonly Color _steamCyan = Color.FromArgb(102, 192, 244);
-    private readonly Color _gold = Color.FromArgb(245, 197, 24);
-    private readonly Color _emerald = Color.FromArgb(34, 197, 94);
+    // Refined obsidian-slate gaming palette with cyan/gold accents and clean borders
+    private readonly Color _bg = Color.FromArgb(11, 15, 23);
+    private readonly Color _panel = Color.FromArgb(17, 24, 39);
+    private readonly Color _card = Color.FromArgb(24, 33, 51);
+    private readonly Color _cardHover = Color.FromArgb(33, 45, 69);
+    private readonly Color _steamBlue = Color.FromArgb(14, 165, 233);
+    private readonly Color _steamCyan = Color.FromArgb(56, 189, 248);
+    private readonly Color _gold = Color.FromArgb(250, 204, 21);
+    private readonly Color _emerald = Color.FromArgb(16, 185, 129);
     private readonly Color _rose = Color.FromArgb(244, 63, 94);
-    private readonly Color _border = Color.FromArgb(46, 61, 88);
-    private readonly Color _text = Color.FromArgb(241, 245, 249);
+    private readonly Color _border = Color.FromArgb(51, 65, 85);
+    private readonly Color _text = Color.FromArgb(248, 250, 252);
     private readonly Color _muted = Color.FromArgb(148, 163, 184);
 
     private List<GameEntry> _libraryGames = new();
@@ -1084,6 +1113,8 @@ public sealed class MainForm : Form
         {
             using var pen = new Pen(_border, 1f);
             e.Graphics.DrawRectangle(pen, 0, 0, pnl.Width - 1, pnl.Height - 1);
+            using var accentPen = new Pen(Color.FromArgb(90, _steamCyan), 2f);
+            e.Graphics.DrawLine(accentPen, 1, 1, pnl.Width - 2, 1);
         };
         return pnl;
     }
@@ -1128,12 +1159,12 @@ public sealed class MainForm : Form
         };
         var lblSub = new Label
         {
-            Text = "مشغّل الألعاب وإدارة الحفظ والمودات",
+            Text = "مشغّل الألعاب وإدارة الحفظ والمودات  •  STEAM SYNC",
             Dock = DockStyle.Left,
-            Width = 340,
+            Width = 370,
             TextAlign = ContentAlignment.MiddleLeft,
             ForeColor = _steamCyan,
-            Font = new Font("Segoe UI", 9.5f)
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
         };
         headerBar.Controls.Add(lblSub);
         headerBar.Controls.Add(lblBrand);
@@ -1432,8 +1463,28 @@ public sealed class MainForm : Form
             ForeColor = _text,
             BorderStyle = BorderStyle.None,
             Font = new Font("Segoe UI", 10f),
-            ItemHeight = 34,
+            ItemHeight = 38,
+            DrawMode = DrawMode.OwnerDrawFixed,
             IntegralHeight = false
+        };
+        _lstDetected.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0 || e.Index >= _filteredDetectedGames.Count) return;
+            var item = _filteredDetectedGames[e.Index];
+            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            using var bgBrush = new SolidBrush(selected ? _steamBlue : (e.Index % 2 == 0 ? _card : Color.FromArgb(22, 30, 47)));
+            e.Graphics.FillRectangle(bgBrush, e.Bounds);
+
+            string tag = item.IsSteam ? "◆ [Steam] " : "[" + item.Source + "] ";
+            Color textCol = selected ? Color.White : (item.IsSteam ? _steamCyan : _text);
+            TextRenderer.DrawText(
+                e.Graphics,
+                tag + item.Name,
+                new Font(e.Font ?? Font, selected || item.IsSteam ? FontStyle.Bold : FontStyle.Regular),
+                new Rectangle(e.Bounds.X + 10, e.Bounds.Y + 4, e.Bounds.Width - 20, e.Bounds.Height - 8),
+                textCol,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
+            );
         };
         _lstDetected.SelectedIndexChanged += (_, _) => { int idx = _lstDetected.SelectedIndex; if (idx >= 0 && idx < _filteredDetectedGames.Count) SelectDetectedGame(_filteredDetectedGames[idx]); };
 
