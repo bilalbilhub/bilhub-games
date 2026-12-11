@@ -1,7 +1,7 @@
 {
   "version": "20.0.0",
   "encrypted_file": "bilhub_app.enc",
-  "sha256_decrypted_zip": "f5ae5ce002a019bfbf0db4db9188e5bb8c5b66e690feddec450b0dd222ec8c76",
+  "sha256_decrypted_zip": "94f3dcf50bfe99de97c32c7bc1ba434fa5733c313460f265b6202e6ad0917245",
   "entry_folder": "",
   "launch_command": "dotnet run -c Release --no-launch-profile"
 }
