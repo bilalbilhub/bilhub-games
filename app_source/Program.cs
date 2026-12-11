@@ -355,9 +355,9 @@ internal static class GameEngine
         return result;
     }
 
-    private static List<string> GetSteamCommonRoots()
+    private static List<(string CommonDir, string SteamAppsDir)> GetSteamLibraryDirs()
     {
-        var steamRoots = new List<string>();
+        var result = new List<(string CommonDir, string SteamAppsDir)>();
         var steamBases = new List<string>();
 
         try
@@ -369,27 +369,34 @@ internal static class GameEngine
         }
         catch { }
 
-        foreach (string drive in new[] { "C:", "D:", "E:", "F:", "G:" })
+        try
         {
-            foreach (string rel in new[]
+            foreach (var drv in DriveInfo.GetDrives())
             {
-                @"Program Files (x86)\Steam",
-                @"Program Files\Steam",
-                @"Steam",
-                @"SteamLibrary"
-            })
-            {
-                steamBases.Add(System.IO.Path.Combine(drive + "\\", rel));
+                if (!drv.IsReady) continue;
+                string root = drv.RootDirectory.FullName;
+                foreach (string rel in new[]
+                {
+                    @"Program Files (x86)\Steam",
+                    @"Program Files\Steam",
+                    @"Steam",
+                    @"SteamLibrary"
+                })
+                {
+                    steamBases.Add(System.IO.Path.Combine(root, rel));
+                }
             }
         }
+        catch { }
 
         foreach (string baseDir in steamBases.Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d)).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            string defaultCommon = System.IO.Path.Combine(baseDir, "steamapps", "common");
-            if (Directory.Exists(defaultCommon))
-                steamRoots.Add(defaultCommon);
+            string steamApps = System.IO.Path.Combine(baseDir, "steamapps");
+            string commonDir = System.IO.Path.Combine(steamApps, "common");
+            if (Directory.Exists(commonDir) && Directory.Exists(steamApps))
+                result.Add((commonDir, steamApps));
 
-            string libVdf = System.IO.Path.Combine(baseDir, "steamapps", "libraryfolders.vdf");
+            string libVdf = System.IO.Path.Combine(steamApps, "libraryfolders.vdf");
             if (File.Exists(libVdf))
             {
                 try
@@ -400,9 +407,10 @@ internal static class GameEngine
                         if (m.Success)
                         {
                             string libPath = m.Groups[1].Value.Replace("\\\\", "\\").Replace('/', '\\');
-                            string extraCommon = System.IO.Path.Combine(libPath, "steamapps", "common");
-                            if (Directory.Exists(extraCommon))
-                                steamRoots.Add(extraCommon);
+                            string extraApps = System.IO.Path.Combine(libPath, "steamapps");
+                            string extraCommon = System.IO.Path.Combine(extraApps, "common");
+                            if (Directory.Exists(extraCommon) && Directory.Exists(extraApps))
+                                result.Add((extraCommon, extraApps));
                         }
                     }
                 }
@@ -410,7 +418,38 @@ internal static class GameEngine
             }
         }
 
-        return steamRoots.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return result
+            .GroupBy(x => x.CommonDir, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+    }
+
+    private static Dictionary<string, string> ReadSteamManifestNames(string steamAppsDir)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (string acf in Directory.EnumerateFiles(steamAppsDir, "appmanifest_*.acf", SearchOption.TopDirectoryOnly))
+            {
+                string? installDir = null;
+                string? gameName = null;
+                foreach (string line in File.ReadAllLines(acf, Encoding.UTF8))
+                {
+                    var mInstall = System.Text.RegularExpressions.Regex.Match(line, "^\s*\"installdir\"\s+\"([^\"]+)\"$");
+                    if (mInstall.Success) installDir = mInstall.Groups[1].Value;
+
+                    var mName = System.Text.RegularExpressions.Regex.Match(line, "^\s*\"name\"\s+\"([^\"]+)\"$");
+                    if (mName.Success) gameName = mName.Groups[1].Value;
+                }
+                if (!string.IsNullOrWhiteSpace(installDir) && !string.IsNullOrWhiteSpace(gameName))
+                {
+                    string fullGameDir = System.IO.Path.Combine(steamAppsDir, "common", installDir);
+                    map[fullGameDir] = gameName;
+                }
+            }
+        }
+        catch { }
+        return map;
     }
 
     public static List<GameEntry> ScanLocalFoldersForImport()
@@ -418,27 +457,62 @@ internal static class GameEngine
         var result = new List<GameEntry>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var roots = new List<(string Path, string Source)>();
-        foreach (string steamCommon in GetSteamCommonRoots())
+        foreach (var steamLib in GetSteamLibraryDirs())
         {
-            roots.Add((steamCommon, "Steam"));
+            var manifestNames = ReadSteamManifestNames(steamLib.SteamAppsDir);
+            try
+            {
+                foreach (string dir in Directory.EnumerateDirectories(steamLib.CommonDir).OrderBy(d => System.IO.Path.GetFileName(d)))
+                {
+                    if (IsSelfLauncherFolder(dir)) continue;
+                    string fname = System.IO.Path.GetFileName(dir) ?? "";
+                    if (fname.StartsWith(".", StringComparison.Ordinal)) continue;
+                    if (!seen.Add(dir)) continue;
+
+                    string exe = PickMainExe(dir);
+                    if (!string.IsNullOrWhiteSpace(exe) && File.Exists(exe))
+                    {
+                        string displayName = manifestNames.TryGetValue(dir, out var mName) && !string.IsNullOrWhiteSpace(mName)
+                            ? mName
+                            : fname;
+
+                        result.Add(new GameEntry
+                        {
+                            Name = displayName,
+                            Path = dir,
+                            Exe = exe,
+                            EngineType = "تلقائي (Auto)",
+                            Source = "Steam",
+                            IsSteam = true
+                        });
+                    }
+                }
+            }
+            catch { }
         }
 
-        foreach (string drive in new[] { "C:", "D:", "E:", "F:" })
+        var roots = new List<(string Path, string Source)>();
+        try
         {
-            foreach (var spec in new[]
+            foreach (var drv in DriveInfo.GetDrives())
             {
-                ("Games", "مجلد ألعاب"),
-                ("Game", "مجلد ألعاب"),
-                ("Epic Games", "Epic Games"),
-                ("XboxGames", "XboxGames"),
-                ("Rockstar Games", "Rockstar")
-            })
-            {
-                string p = System.IO.Path.Combine(drive + "\\", spec.Item1);
-                if (Directory.Exists(p)) roots.Add((p, spec.Item2));
+                if (!drv.IsReady) continue;
+                string root = drv.RootDirectory.FullName;
+                foreach (var spec in new[]
+                {
+                    ("Games", "مجلد ألعاب"),
+                    ("Game", "مجلد ألعاب"),
+                    ("Epic Games", "Epic Games"),
+                    ("XboxGames", "XboxGames"),
+                    ("Rockstar Games", "Rockstar")
+                })
+                {
+                    string p = System.IO.Path.Combine(root, spec.Item1);
+                    if (Directory.Exists(p)) roots.Add((p, spec.Item2));
+                }
             }
         }
+        catch { }
 
         string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         foreach (string sub in new[] { "Downloads", "Desktop" })
@@ -461,7 +535,6 @@ internal static class GameEngine
                     string exe = PickMainExe(dir);
                     if (!string.IsNullOrWhiteSpace(exe) && File.Exists(exe))
                     {
-                        bool isSteamGame = string.Equals(rt.Source, "Steam", StringComparison.OrdinalIgnoreCase);
                         result.Add(new GameEntry
                         {
                             Name = fname,
@@ -469,7 +542,7 @@ internal static class GameEngine
                             Exe = exe,
                             EngineType = "تلقائي (Auto)",
                             Source = rt.Source,
-                            IsSteam = isSteamGame
+                            IsSteam = false
                         });
                     }
                 }
