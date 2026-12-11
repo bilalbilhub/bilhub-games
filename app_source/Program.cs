@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using Microsoft.Win32;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -354,12 +355,75 @@ internal static class GameEngine
         return result;
     }
 
+    private static List<string> GetSteamCommonRoots()
+    {
+        var steamRoots = new List<string>();
+        var steamBases = new List<string>();
+
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
+            string? regPath = key?.GetValue("SteamPath") as string;
+            if (!string.IsNullOrWhiteSpace(regPath))
+                steamBases.Add(regPath.Replace('/', '\\'));
+        }
+        catch { }
+
+        foreach (string drive in new[] { "C:", "D:", "E:", "F:", "G:" })
+        {
+            foreach (string rel in new[]
+            {
+                @"Program Files (x86)\Steam",
+                @"Program Files\Steam",
+                @"Steam",
+                @"SteamLibrary"
+            })
+            {
+                steamBases.Add(System.IO.Path.Combine(drive + "\\", rel));
+            }
+        }
+
+        foreach (string baseDir in steamBases.Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d)).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            string defaultCommon = System.IO.Path.Combine(baseDir, "steamapps", "common");
+            if (Directory.Exists(defaultCommon))
+                steamRoots.Add(defaultCommon);
+
+            string libVdf = System.IO.Path.Combine(baseDir, "steamapps", "libraryfolders.vdf");
+            if (File.Exists(libVdf))
+            {
+                try
+                {
+                    foreach (string line in File.ReadAllLines(libVdf, Encoding.UTF8))
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(line, "^\s*\"path\"\s+\"([^\"]+)\"$");
+                        if (m.Success)
+                        {
+                            string libPath = m.Groups[1].Value.Replace("\\\\", "\\").Replace('/', '\\');
+                            string extraCommon = System.IO.Path.Combine(libPath, "steamapps", "common");
+                            if (Directory.Exists(extraCommon))
+                                steamRoots.Add(extraCommon);
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        return steamRoots.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
     public static List<GameEntry> ScanLocalFoldersForImport()
     {
         var result = new List<GameEntry>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         var roots = new List<(string Path, string Source)>();
+        foreach (string steamCommon in GetSteamCommonRoots())
+        {
+            roots.Add((steamCommon, "Steam"));
+        }
+
         foreach (string drive in new[] { "C:", "D:", "E:", "F:" })
         {
             foreach (var spec in new[]
@@ -397,6 +461,7 @@ internal static class GameEngine
                     string exe = PickMainExe(dir);
                     if (!string.IsNullOrWhiteSpace(exe) && File.Exists(exe))
                     {
+                        bool isSteamGame = string.Equals(rt.Source, "Steam", StringComparison.OrdinalIgnoreCase);
                         result.Add(new GameEntry
                         {
                             Name = fname,
@@ -404,7 +469,7 @@ internal static class GameEngine
                             Exe = exe,
                             EngineType = "تلقائي (Auto)",
                             Source = rt.Source,
-                            IsSteam = false
+                            IsSteam = isSteamGame
                         });
                     }
                 }
