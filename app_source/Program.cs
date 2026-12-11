@@ -360,6 +360,9 @@ internal static class GameEngine
         var result = new List<(string CommonDir, string SteamAppsDir)>();
         var steamBases = new List<string>();
 
+        // Explicit priority path provided by user
+        steamBases.Add(@"C:\Program Files (x86)\Steam");
+
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
@@ -369,6 +372,7 @@ internal static class GameEngine
         }
         catch { }
 
+        // Check across all ready drives (any drive letter)
         try
         {
             foreach (var drv in DriveInfo.GetDrives())
@@ -388,6 +392,22 @@ internal static class GameEngine
             }
         }
         catch { }
+
+        // Also check letters A-Z even if DriveInfo has any quirk
+        foreach (char letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        {
+            string dRoot = letter + ":\\";
+            foreach (string rel in new[]
+            {
+                @"Program Files (x86)\Steam",
+                @"Program Files\Steam",
+                @"Steam",
+                @"SteamLibrary"
+            })
+            {
+                steamBases.Add(System.IO.Path.Combine(dRoot, rel));
+            }
+        }
 
         foreach (string baseDir in steamBases.Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d)).Distinct(StringComparer.OrdinalIgnoreCase))
         {
