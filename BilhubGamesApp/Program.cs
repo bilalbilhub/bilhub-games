@@ -2,2282 +2,1775 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
-using Microsoft.Win32;
-using System.Runtime.InteropServices;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 
-namespace BilhubGames;
+namespace BilhubGamesApp;
 
-internal static class NativeProcessTools
+internal sealed class GameItem
 {
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool SetPriorityClass(IntPtr hProcess, uint dwPriorityClass);
-
-    public const uint ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000;
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "Unknown Game";
+    public string Source { get; set; } = "Local"; // Steam, Rockstar, Delisted Steam, Smart Store, Local
+    public string Platform { get; set; } = "PC / Steam";
+    public string FolderPath { get; set; } = "";
+    public string ExePath { get; set; } = "";
+    public string SteamAppId { get; set; } = "";
+    public bool IsInstalled { get; set; }
+    public bool InStore { get; set; }
+    public bool KeepInSteam { get; set; }
+    public bool IsDelistedFromSteam { get; set; }
+    public string LastPlayed { get; set; } = "Never";
+    public int PlayMinutes { get; set; }
+    public string SizeLabel { get; set; } = "500 MB";
+    public string Category { get; set; } = "UNCATEGORIZED";
+    public string PriceLabel { get; set; } = "FREE";
+    public string RatingLabel { get; set; } = "Very Positive";
+    public string Tagline { get; set; } = "Ready in Bilhub Steam-style launcher";
+    public string SmartNote { get; set; } = "Smart engine ready";
 }
 
-internal static class Program
+internal sealed class LauncherSettings
 {
-    private const string SingleInstanceMutexName = @"Local\BilhubGames_Launcher_SingleInstance_v20";
-    private const string CloseExistingEventName = @"Local\BilhubGames_Launcher_CloseExisting_v20";
+    public bool LowSpecMode { get; set; } = true;
+    public bool AutoCleanTemp { get; set; } = true;
+    public bool UseSteamProtocolWhenAvailable { get; set; } = true;
+    public string EngineMode { get; set; } = "Bilhub Smart Engine v2.4 (Fast Sync + Local Build)";
+    public string ActiveAddonProfile { get; set; } = "FPS Boost + Mod Guard + Auto Backup";
+}
 
-    [STAThread]
-    private static void Main(string[] args)
+internal sealed class SaveData
+{
+    public List<GameItem> Library { get; set; } = new();
+    public List<GameItem> CustomStoreItems { get; set; } = new();
+    public List<string> RecentLog { get; set; } = new();
+    public LauncherSettings Settings { get; set; } = new();
+    public string Username { get; set; } = "BILALROBLOX";
+}
+
+internal static class VisualEngine
+{
+    public static Icon GetAppExeIcon()
     {
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        Application.SetHighDpiMode(HighDpiMode.SystemAware);
+        try
+        {
+            string? exePath = Process.GetCurrentProcess().MainModule?.FileName;
+            if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
+            {
+                var extracted = Icon.ExtractAssociatedIcon(exePath);
+                if (extracted != null) return (Icon)extracted.Clone();
+            }
+        }
+        catch { }
 
-        bool createdNew = false;
-        Mutex? instanceMutex = null;
-        EventWaitHandle? closeEvent = null;
+        return CreateFallbackIcon();
+    }
+
+    public static Icon ExtractIconForFileOrDefault(string? filePath)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
+            {
+                var ext = Icon.ExtractAssociatedIcon(filePath);
+                if (ext != null) return (Icon)ext.Clone();
+            }
+        }
+        catch { }
+        return GetAppExeIcon();
+    }
+
+    private static Icon CreateFallbackIcon()
+    {
+        using var bmp = new Bitmap(64, 64);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using var grad = new LinearGradientBrush(
+            new Rectangle(0, 0, 64, 64),
+            Color.FromArgb(26, 159, 255),
+            Color.FromArgb(20, 24, 32),
+            45f
+        );
+        g.FillEllipse(grad, 4, 4, 56, 56);
+        using var pen = new Pen(Color.FromArgb(102, 192, 244), 3);
+        g.DrawEllipse(pen, 4, 4, 56, 56);
+        using var fnt = new Font("Segoe UI", 22, FontStyle.Bold);
+        using var br = new SolidBrush(Color.White);
+        var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        g.DrawString("B", fnt, br, new RectangleF(0, 2, 64, 64), sf);
+        return Icon.FromHandle(bmp.GetHicon());
+    }
+
+    public static (Color Dominant, Color Accent) ExtractDominantColors(Image? img)
+    {
+        if (img == null)
+            return (Color.FromArgb(27, 40, 56), Color.FromArgb(26, 159, 255));
 
         try
         {
-            closeEvent = new EventWaitHandle(false, EventResetMode.ManualReset, CloseExistingEventName);
-            instanceMutex = new Mutex(true, SingleInstanceMutexName, out createdNew);
-
-            if (!createdNew)
+            using var small = new Bitmap(img, new Size(16, 16));
+            long rSum = 0, gSum = 0, bSum = 0, count = 0;
+            for (int y = 0; y < small.Height; y++)
             {
-                closeEvent.Set();
-                bool acquired = false;
-                try { acquired = instanceMutex.WaitOne(TimeSpan.FromMilliseconds(3500)); }
-                catch (AbandonedMutexException) { acquired = true; }
-
-                if (!acquired)
+                for (int x = 0; x < small.Width; x++)
                 {
-                    int currentPid = Environment.ProcessId;
-                    foreach (var proc in Process.GetProcessesByName("BilhubGamesApp"))
-                    {
-                        if (proc.Id != currentPid)
-                        {
-                            try { proc.Kill(true); proc.WaitForExit(1000); } catch { }
-                        }
-                    }
-                    try { instanceMutex.WaitOne(1000); } catch { }
+                    Color c = small.GetPixel(x, y);
+                    if (c.A < 30) continue;
+                    rSum += c.R;
+                    gSum += c.G;
+                    bSum += c.B;
+                    count++;
                 }
-                closeEvent.Reset();
             }
+            if (count > 0)
+            {
+                int r = (int)(rSum / count);
+                int g = (int)(gSum / count);
+                int b = (int)(bSum / count);
+                var dom = Color.FromArgb(Math.Clamp(r / 2 + 16, 18, 90), Math.Clamp(g / 2 + 22, 24, 100), Math.Clamp(b / 2 + 32, 32, 120));
+                var acc = Color.FromArgb(Math.Clamp(r + 45, 50, 255), Math.Clamp(g + 45, 90, 255), Math.Clamp(b + 45, 130, 255));
+                return (dom, acc);
+            }
+        }
+        catch { }
 
-            GameEngine.GetBilhubGamesRoot();
-            Application.Run(new MainForm(closeEvent));
-        }
-        catch (Exception ex)
+        return (Color.FromArgb(27, 40, 56), Color.FromArgb(26, 159, 255));
+    }
+
+    public static Bitmap BuildAnimatedHeroBanner(
+        int width,
+        int height,
+        string badgeText,
+        string title,
+        string subtitle,
+        Image? iconImage,
+        double phase,
+        float slideOffsetX
+    )
+    {
+        int w = Math.Max(400, width);
+        int h = Math.Max(140, height);
+        var bmp = new Bitmap(w, h);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+        var (dom, acc) = ExtractDominantColors(iconImage);
+
+        // Animated gradient shift
+        float wave = (float)((Math.Sin(phase) + 1.0) * 0.5);
+        int r1 = Math.Clamp(dom.R + (int)(wave * 18), 15, 110);
+        int g1 = Math.Clamp(dom.G + (int)(wave * 24), 20, 125);
+        int b1 = Math.Clamp(dom.B + (int)(wave * 32), 28, 150);
+
+        using var bgBrush = new LinearGradientBrush(
+            new Rectangle(0, 0, w, h),
+            Color.FromArgb(r1, g1, b1),
+            Color.FromArgb(15, 19, 27),
+            (float)(10.0 + Math.Sin(phase * 0.7) * 8.0)
+        );
+        g.FillRectangle(bgBrush, 0, 0, w, h);
+
+        // Moving luminous orbs inspired by Steam + EXE icon palette
+        float orb1X = (float)(w - 280 + Math.Cos(phase * 1.1) * 42);
+        float orb1Y = (float)(-55 + Math.Sin(phase * 1.4) * 24);
+        using var orb1 = new SolidBrush(Color.FromArgb(56, acc));
+        g.FillEllipse(orb1, orb1X, orb1Y, 340, 260);
+
+        float orb2X = (float)(160 + Math.Sin(phase * 0.9) * 55);
+        float orb2Y = (float)(h - 110 + Math.Cos(phase * 1.2) * 18);
+        using var orb2 = new SolidBrush(Color.FromArgb(40, Color.FromArgb(102, 192, 244)));
+        g.FillEllipse(orb2, orb2X, orb2Y, 300, 190);
+
+        // Animated scan / light sweep beam
+        int sweepX = (int)(((phase % (Math.PI * 2)) / (Math.PI * 2)) * (w + 260)) - 130;
+        using var sweepBrush = new LinearGradientBrush(
+            new Rectangle(sweepX, 0, 130, h),
+            Color.FromArgb(0, acc),
+            Color.FromArgb(34, Color.White),
+            0f
+        );
+        g.FillRectangle(sweepBrush, sweepX, 0, 130, h);
+
+        // Subtle grid lines
+        using var gridPen = new Pen(Color.FromArgb(16, 255, 255, 255), 1);
+        for (int x = 0; x < w; x += 52)
+            g.DrawLine(gridPen, x, 0, x, h);
+        for (int y = 0; y < h; y += 52)
+            g.DrawLine(gridPen, 0, y, w, y);
+
+        float shift = slideOffsetX;
+
+        // Icon badge on left with gentle pulse
+        if (iconImage != null)
         {
-            MessageBox.Show(ex.ToString(), "خطأ غير متوقع - بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            float pulse = (float)(Math.Sin(phase * 2.2) * 2.5);
+            var badgeRect = new RectangleF(32 + shift, 36 + pulse * 0.4f, 114, 114);
+            using var badgeBg = new SolidBrush(Color.FromArgb(190, 13, 17, 24));
+            using var badgeBorder = new Pen(Color.FromArgb(185, acc), 2.2f);
+            FillRoundedRect(g, badgeBg, badgeRect, 14);
+            DrawRoundedRect(g, badgeBorder, badgeRect, 14);
+            g.DrawImage(iconImage, new RectangleF(49 + shift, 53 + pulse * 0.4f, 80, 80));
         }
-        finally
+
+        float textX = 166 + shift;
+        using var pillFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+        using var titleFont = new Font("Segoe UI", 23f, FontStyle.Bold);
+        using var subFont = new Font("Segoe UI", 10.5f, FontStyle.Regular);
+
+        var pillRect = new RectangleF(textX, 36, Math.Min(340, w - textX - 30), 24);
+        using var pillBg = new SolidBrush(Color.FromArgb(72, acc));
+        FillRoundedRect(g, pillBg, pillRect, 5);
+        using var pillFg = new SolidBrush(Color.FromArgb(205, 236, 255));
+        g.DrawString(badgeText, pillFont, pillFg, pillRect.X + 10, pillRect.Y + 4);
+
+        using var titleFg = new SolidBrush(Color.White);
+        g.DrawString(title, titleFont, titleFg, new RectangleF(textX, 66, Math.Max(200, w - textX - 28), 48));
+
+        using var subFg = new SolidBrush(Color.FromArgb(220, 230, 240));
+        g.DrawString(subtitle, subFont, subFg, new RectangleF(textX, 118, Math.Max(200, w - textX - 28), 46));
+
+        // Bottom fade & animated energy bar
+        using var bottomFade = new LinearGradientBrush(
+            new Rectangle(0, h - 38, w, 38),
+            Color.FromArgb(0, 23, 26, 33),
+            Color.FromArgb(240, 23, 26, 33),
+            90f
+        );
+        g.FillRectangle(bottomFade, 0, h - 38, w, 38);
+
+        int barW = (int)(w * (0.28 + 0.14 * ((Math.Sin(phase * 1.5) + 1.0) * 0.5)));
+        using var barBrush = new SolidBrush(Color.FromArgb(215, acc));
+        g.FillRectangle(barBrush, 0, h - 3, barW, 3);
+
+        return bmp;
+    }
+
+    public static void FillRoundedRect(Graphics g, Brush brush, RectangleF rect, float radius)
+    {
+        using var path = MakeRoundedPath(rect, radius);
+        g.FillPath(brush, path);
+    }
+
+    public static void DrawRoundedRect(Graphics g, Pen pen, RectangleF rect, float radius)
+    {
+        using var path = MakeRoundedPath(rect, radius);
+        g.DrawPath(pen, path);
+    }
+
+    private static GraphicsPath MakeRoundedPath(RectangleF bounds, float radius)
+    {
+        float d = radius * 2f;
+        var path = new GraphicsPath();
+        if (d <= 0 || bounds.Width < d || bounds.Height < d)
         {
-            try { instanceMutex?.ReleaseMutex(); } catch { }
-            try { instanceMutex?.Dispose(); } catch { }
-            try { closeEvent?.Dispose(); } catch { }
+            path.AddRectangle(bounds);
+            return path;
         }
+        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 }
 
-public sealed class GameEntry
+internal static class DataAndCatalogService
 {
-    public string Name { get; set; } = "";
-    public string Path { get; set; } = "";
-    public string Exe { get; set; } = "";
-    public string LaunchArgs { get; set; } = "";
-    public string EngineType { get; set; } = "تلقائي (Auto)";
-    public string Source { get; set; } = "بيل هاب قيمز";
-    public bool IsSteam { get; set; }
-    public bool HighPriority { get; set; } = true;
-    public bool AutoFallbackSearch { get; set; } = true;
-    public bool Favorite { get; set; } = false;
-    public string Notes { get; set; } = "";
-    public int PlayCount { get; set; } = 0;
-}
-
-internal static class GameEngine
-{
-    private static readonly HashSet<string> IgnoredExeKeywords = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> IgnoredSteamFolders = new(StringComparer.OrdinalIgnoreCase)
     {
-        "unins", "uninstall", "setup", "crash", "report", "redist",
-        "ue4prereq", "dxsetup", "vcredist", "launcher", "easyanticheat",
-        "eac", "unitycrashhandler", "bilhubgames", "bilhubgamesapp", "bilhublauncher"
+        "Steamworks Shared",
+        "Steam Controller Configs",
+        "SteamVR",
+        "Proton Experimental",
+        "Proton Hotfix"
     };
 
-    private static readonly HashSet<string> PureTrackerFiles = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly string[] IgnoredNamePrefixes =
     {
-        "crashpad_handler.exe",
-        "unitycrashhandler64.exe",
-        "unitycrashhandler32.exe",
-        "sentry-crashpad.exe"
+        "BilhubGames",
+        "bilhub-games",
+        "bilhub_games",
+        "dist_"
     };
 
-    private static readonly string[] TelemetryFolderNames =
+    public static string GetDataDir()
     {
-        "telemetry",
-        "analytics",
-        "crashreports",
-        "crashdumps"
-    };
-
-    public static string GetBilhubGamesRoot()
-    {
-        string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        string root = System.IO.Path.Combine(docs, "BILHUB GAMES");
-        Directory.CreateDirectory(root);
-        return root;
+        string dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "BilhubGames"
+        );
+        Directory.CreateDirectory(dir);
+        return dir;
     }
 
-    private static string GetLibraryDbPath()
+    public static SaveData LoadSave()
     {
-        return System.IO.Path.Combine(GetBilhubGamesRoot(), "bilhub_library.json");
-    }
-
-    public static List<GameEntry> LoadSavedLibrary()
-    {
-        string dbPath = GetLibraryDbPath();
-        if (!File.Exists(dbPath)) return new List<GameEntry>();
-        try
+        string file = Path.Combine(GetDataDir(), "steam_library_v2.json");
+        if (File.Exists(file))
         {
-            string json = File.ReadAllText(dbPath, Encoding.UTF8);
-            var raw = JsonSerializer.Deserialize<List<GameEntry>>(json) ?? new List<GameEntry>();
-            var valid = raw.Where(x =>
-                !string.IsNullOrWhiteSpace(x.Path) &&
-                Directory.Exists(x.Path) &&
-                !IsSelfLauncherFolder(x.Path)
-            ).ToList();
-
-            if (valid.Count != raw.Count)
-                SaveLibraryList(valid);
-
-            return valid;
-        }
-        catch { return new List<GameEntry>(); }
-    }
-
-    public static void SaveLibraryList(List<GameEntry> entries)
-    {
-        try
-        {
-            File.WriteAllText(
-                GetLibraryDbPath(),
-                JsonSerializer.Serialize(entries, new JsonSerializerOptions { WriteIndented = true }),
-                Encoding.UTF8
-            );
-        }
-        catch { }
-    }
-
-    public static void UpsertSavedGame(GameEntry entry)
-    {
-        try
-        {
-            var list = LoadSavedLibrary();
-            int idx = list.FindIndex(x => string.Equals(x.Path, entry.Path, StringComparison.OrdinalIgnoreCase));
-            if (idx >= 0) list[idx] = entry;
-            else list.Add(entry);
-            SaveLibraryList(list);
-        }
-        catch { }
-    }
-
-    public static void RemoveSavedGameByPath(string gamePath)
-    {
-        try
-        {
-            var list = LoadSavedLibrary();
-            var filtered = list.Where(x => !string.Equals(x.Path, gamePath, StringComparison.OrdinalIgnoreCase)).ToList();
-            SaveLibraryList(filtered);
-        }
-        catch { }
-    }
-
-    public static void RemoveDeletedGamesFromDb()
-    {
-        try
-        {
-            var list = LoadSavedLibrary();
-            var cleaned = list.Where(x => !string.IsNullOrWhiteSpace(x.Path) && Directory.Exists(x.Path)).ToList();
-            if (cleaned.Count != list.Count)
-                SaveLibraryList(cleaned);
-        }
-        catch { }
-    }
-
-    private static bool IsSelfLauncherFolder(string dir)
-    {
-        try
-        {
-            string fullDir = System.IO.Path.GetFullPath(dir).TrimEnd('\\', '/');
-            string bilhubRoot = System.IO.Path.GetFullPath(GetBilhubGamesRoot()).TrimEnd('\\', '/');
-            if (string.Equals(fullDir, bilhubRoot, StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            string baseDir = System.IO.Path.GetFullPath(AppContext.BaseDirectory).TrimEnd('\\', '/');
-            if (string.Equals(fullDir, baseDir, StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            string? procPath = Environment.ProcessPath;
-            if (!string.IsNullOrWhiteSpace(procPath))
-            {
-                string? procDir = System.IO.Path.GetDirectoryName(procPath);
-                if (!string.IsNullOrWhiteSpace(procDir) && string.Equals(fullDir, System.IO.Path.GetFullPath(procDir).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-        }
-        catch { }
-        return false;
-    }
-
-    public static string DetectEngineName(string gameDir)
-    {
-        try
-        {
-            if (!Directory.Exists(gameDir)) return "تلقائي (Auto)";
-            if (Directory.EnumerateFiles(gameDir, "UnityPlayer.dll", SearchOption.AllDirectories).Any())
-                return "محرك Unity";
-            if (Directory.EnumerateFiles(gameDir, "*UE4*.dll", SearchOption.AllDirectories).Any() ||
-                Directory.EnumerateFiles(gameDir, "*UE5*.dll", SearchOption.AllDirectories).Any() ||
-                Directory.EnumerateDirectories(gameDir, "Engine", SearchOption.TopDirectoryOnly).Any())
-                return "محرك Unreal";
-            if (Directory.EnumerateFiles(gameDir, "*.pck", SearchOption.AllDirectories).Any() ||
-                Directory.EnumerateFiles(gameDir, "*godot*.exe", SearchOption.AllDirectories).Any())
-                return "محرك Godot";
-            if (Directory.EnumerateFiles(gameDir, "Game.rgss3a", SearchOption.AllDirectories).Any() ||
-                Directory.EnumerateFiles(gameDir, "package.nw", SearchOption.AllDirectories).Any() ||
-                File.Exists(System.IO.Path.Combine(gameDir, "www", "index.html")))
-                return "محرك RPG Maker / Web";
-            if (Directory.EnumerateFiles(gameDir, "*.py", SearchOption.AllDirectories).Any())
-                return "محرك Python / Ren'Py";
-        }
-        catch { }
-        return "تشغيل مباشر (Native)";
-    }
-
-    private static IEnumerable<string> SafeEnumerateFiles(string rootDir)
-    {
-        var stack = new Stack<string>();
-        stack.Push(rootDir);
-        while (stack.Count > 0)
-        {
-            string current = stack.Pop();
-            string[] subDirs = Array.Empty<string>();
-            try { subDirs = Directory.GetDirectories(current); }
-            catch { }
-
-            foreach (string sd in subDirs)
-            {
-                string dname = System.IO.Path.GetFileName(sd);
-                if (!string.IsNullOrEmpty(dname) && !dname.StartsWith(".", StringComparison.Ordinal))
-                    stack.Push(sd);
-            }
-
-            string[] files = Array.Empty<string>();
-            try { files = Directory.GetFiles(current); }
-            catch { }
-
-            foreach (string f in files)
-                yield return f;
-        }
-    }
-
-    public static List<string> FindAllLaunchableCandidates(string gameDir)
-    {
-        var list = new List<string>();
-        try
-        {
-            if (!Directory.Exists(gameDir)) return list;
-            string? selfExePath = Environment.ProcessPath;
-            var all = SafeEnumerateFiles(gameDir)
-                .Where(p =>
-                {
-                    try
-                    {
-                        string ext = System.IO.Path.GetExtension(p);
-                        return string.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(ext, ".bat", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(ext, ".cmd", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(ext, ".py", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(ext, ".html", StringComparison.OrdinalIgnoreCase);
-                    }
-                    catch { return false; }
-                })
-                .Where(p => string.IsNullOrWhiteSpace(selfExePath) || !string.Equals(p, selfExePath, StringComparison.OrdinalIgnoreCase))
-                .Where(p => !string.Equals(System.IO.Path.GetFileNameWithoutExtension(p), "BilhubGamesApp", StringComparison.OrdinalIgnoreCase))
-                .ToList();
-
-            var filtered = all.Where(p =>
-            {
-                string stem = System.IO.Path.GetFileNameWithoutExtension(p);
-                return !IgnoredExeKeywords.Any(k => stem.Contains(k, StringComparison.OrdinalIgnoreCase));
-            }).ToList();
-
-            var pool = filtered.Count > 0 ? filtered : all;
-            return pool
-                .OrderBy(p => string.Equals(System.IO.Path.GetExtension(p), ".exe", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-                .ThenBy(p => string.Equals(System.IO.Path.GetDirectoryName(p), gameDir, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-                .ThenByDescending(p => { try { return new FileInfo(p).Length; } catch { return 0L; } })
-                .ToList();
-        }
-        catch { return list; }
-    }
-
-    public static string PickMainExe(string gameDir)
-    {
-        return FindAllLaunchableCandidates(gameDir).FirstOrDefault() ?? "";
-    }
-
-    public static List<GameEntry> ScanBilhubLibraryGames()
-    {
-        RemoveDeletedGamesFromDb();
-        var result = new List<GameEntry>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string bilhubRoot = GetBilhubGamesRoot();
-
-        try
-        {
-            foreach (string dir in Directory.EnumerateDirectories(bilhubRoot).OrderBy(d => System.IO.Path.GetFileName(d)))
-            {
-                if (IsSelfLauncherFolder(dir)) continue;
-                string fname = System.IO.Path.GetFileName(dir) ?? "";
-                if (fname.StartsWith(".", StringComparison.Ordinal)) continue;
-
-                string exe = PickMainExe(dir);
-                if (!string.IsNullOrWhiteSpace(exe) && File.Exists(exe) && seen.Add(dir))
-                {
-                    result.Add(new GameEntry
-                    {
-                        Name = fname,
-                        Path = dir,
-                        Exe = exe,
-                        EngineType = "تلقائي (Auto)",
-                        Source = "بيل هاب قيمز",
-                        IsSteam = false
-                    });
-                }
-            }
-        }
-        catch { }
-
-        foreach (var saved in LoadSavedLibrary())
-        {
-            if (string.IsNullOrWhiteSpace(saved.Path) || !Directory.Exists(saved.Path)) continue;
-            if (IsSelfLauncherFolder(saved.Path)) continue;
-            if (seen.Add(saved.Path))
-            {
-                if (string.IsNullOrWhiteSpace(saved.Exe) || !File.Exists(saved.Exe))
-                    saved.Exe = PickMainExe(saved.Path);
-
-                if (!string.IsNullOrWhiteSpace(saved.Exe) && File.Exists(saved.Exe))
-                {
-                    saved.Source = "بيل هاب قيمز";
-                    if (string.IsNullOrWhiteSpace(saved.EngineType))
-                        saved.EngineType = "تلقائي (Auto)";
-                    result.Add(saved);
-                }
-            }
-        }
-
-        return result;
-    }
-
-    private static List<(string CommonDir, string SteamAppsDir)> GetSteamLibraryDirs()
-    {
-        var result = new List<(string CommonDir, string SteamAppsDir)>();
-        var steamBases = new List<string>();
-
-        // Explicit priority path provided by user
-        steamBases.Add(@"C:\Program Files (x86)\Steam");
-
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
-            string? regPath = key?.GetValue("SteamPath") as string;
-            if (!string.IsNullOrWhiteSpace(regPath))
-                steamBases.Add(regPath.Replace('/', '\\'));
-        }
-        catch { }
-
-        // Check across all ready drives (any drive letter)
-        try
-        {
-            foreach (var drv in DriveInfo.GetDrives())
-            {
-                if (!drv.IsReady) continue;
-                string root = drv.RootDirectory.FullName;
-                foreach (string rel in new[]
-                {
-                    @"Program Files (x86)\Steam",
-                    @"Program Files\Steam",
-                    @"Steam",
-                    @"SteamLibrary"
-                })
-                {
-                    steamBases.Add(System.IO.Path.Combine(root, rel));
-                }
-            }
-        }
-        catch { }
-
-        // Also check letters A-Z even if DriveInfo has any quirk
-        foreach (char letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        {
-            string dRoot = letter + ":\\";
-            foreach (string rel in new[]
-            {
-                @"Program Files (x86)\Steam",
-                @"Program Files\Steam",
-                @"Steam",
-                @"SteamLibrary"
-            })
-            {
-                steamBases.Add(System.IO.Path.Combine(dRoot, rel));
-            }
-        }
-
-        foreach (string baseDir in steamBases.Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d)).Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            string steamApps = System.IO.Path.Combine(baseDir, "steamapps");
-            string commonDir = System.IO.Path.Combine(steamApps, "common");
-            if (Directory.Exists(commonDir) && Directory.Exists(steamApps))
-                result.Add((commonDir, steamApps));
-
-            string libVdf = System.IO.Path.Combine(steamApps, "libraryfolders.vdf");
-            if (File.Exists(libVdf))
-            {
-                try
-                {
-                    foreach (string line in File.ReadAllLines(libVdf, Encoding.UTF8))
-                    {
-                        var m = System.Text.RegularExpressions.Regex.Match(line, @"^\s*""path""\s+""([^""]+)""$");
-                        if (m.Success)
-                        {
-                            string libPath = m.Groups[1].Value.Replace("\\\\", "\\").Replace('/', '\\');
-                            string extraApps = System.IO.Path.Combine(libPath, "steamapps");
-                            string extraCommon = System.IO.Path.Combine(extraApps, "common");
-                            if (Directory.Exists(extraCommon) && Directory.Exists(extraApps))
-                                result.Add((extraCommon, extraApps));
-                        }
-                    }
-                }
-                catch { }
-            }
-        }
-
-        return result
-            .GroupBy(x => x.CommonDir, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.First())
-            .ToList();
-    }
-
-    private static Dictionary<string, string> ReadSteamManifestNames(string steamAppsDir)
-    {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            foreach (string acf in Directory.EnumerateFiles(steamAppsDir, "appmanifest_*.acf", SearchOption.TopDirectoryOnly))
-            {
-                string? installDir = null;
-                string? gameName = null;
-                foreach (string line in File.ReadAllLines(acf, Encoding.UTF8))
-                {
-                    var mInstall = System.Text.RegularExpressions.Regex.Match(line, @"^\s*""installdir""\s+""([^""]+)""$");
-                    if (mInstall.Success) installDir = mInstall.Groups[1].Value;
-
-                    var mName = System.Text.RegularExpressions.Regex.Match(line, @"^\s*""name""\s+""([^""]+)""$");
-                    if (mName.Success) gameName = mName.Groups[1].Value;
-                }
-                if (!string.IsNullOrWhiteSpace(installDir) && !string.IsNullOrWhiteSpace(gameName))
-                {
-                    string fullGameDir = System.IO.Path.Combine(steamAppsDir, "common", installDir);
-                    map[fullGameDir] = gameName;
-                }
-            }
-        }
-        catch { }
-        return map;
-    }
-
-    public static List<GameEntry> ScanLocalFoldersForImport()
-    {
-        var result = new List<GameEntry>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var steamLib in GetSteamLibraryDirs())
-        {
-            var manifestNames = ReadSteamManifestNames(steamLib.SteamAppsDir);
             try
             {
-                foreach (string dir in Directory.EnumerateDirectories(steamLib.CommonDir).OrderBy(d => System.IO.Path.GetFileName(d)))
-                {
-                    if (IsSelfLauncherFolder(dir)) continue;
-                    string fname = System.IO.Path.GetFileName(dir) ?? "";
-                    if (string.IsNullOrWhiteSpace(fname) || fname.StartsWith(".", StringComparison.Ordinal)) continue;
-                    if (string.Equals(fname, "Steamworks Shared", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(fname, "Steam Controller Configs", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(fname, "SteamVR", StringComparison.OrdinalIgnoreCase)) continue;
+                var s = JsonSerializer.Deserialize<SaveData>(File.ReadAllText(file, Encoding.UTF8));
+                if (s != null) return s;
+            }
+            catch { }
+        }
 
-                    string exe = PickMainExe(dir);
-                    bool hasManifest = manifestNames.TryGetValue(dir, out var mName) && !string.IsNullOrWhiteSpace(mName);
-                    if (!hasManifest && (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))) continue;
+        return new SaveData
+        {
+            Username = (Environment.UserName ?? "BILALROBLOX").ToUpperInvariant(),
+            RecentLog = new List<string>
+            {
+                "EXE icon synced as launcher badge & animated backdrop",
+                "Store includes Steam, Rockstar & Delisted Steam titles",
+                "SETTINGS & Engine add-ons ready"
+            }
+        };
+    }
+
+    public static void Save(SaveData data)
+    {
+        try
+        {
+            string file = Path.Combine(GetDataDir(), "steam_library_v2.json");
+            File.WriteAllText(file, JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    public static List<GameItem> ScanLocalGames()
+    {
+        var items = new List<GameItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var commonDir in GetSteamCommonDirs())
+        {
+            try
+            {
+                foreach (string dir in Directory.EnumerateDirectories(commonDir).OrderBy(Path.GetFileName))
+                {
+                    string folderName = Path.GetFileName(dir) ?? "";
+                    if (string.IsNullOrWhiteSpace(folderName) || folderName.StartsWith(".")) continue;
+                    if (IgnoredSteamFolders.Contains(folderName)) continue;
                     if (!seen.Add(dir)) continue;
 
-                    string displayName = hasManifest ? mName! : fname;
+                    string exe = FindBestExe(dir);
+                    if (string.IsNullOrWhiteSpace(exe)) continue;
 
-                    result.Add(new GameEntry
+                    items.Add(new GameItem
                     {
-                        Name = displayName,
-                        Path = dir,
-                        Exe = exe,
-                        EngineType = "تلقائي (Auto)",
+                        Name = folderName,
                         Source = "Steam",
-                        IsSteam = true
+                        Platform = "Steam",
+                        FolderPath = dir,
+                        ExePath = exe,
+                        IsInstalled = true,
+                        KeepInSteam = true,
+                        SizeLabel = EstimateFolderSize(dir),
+                        LastPlayed = "Ready",
+                        Tagline = "Installed via Steam Library",
+                        SmartNote = "Can launch directly or keep in Steam"
                     });
                 }
             }
             catch { }
         }
 
-        var roots = new List<(string Path, string Source)>();
+        var roots = new List<(string Path, string Source, string Platform)>();
         try
         {
             foreach (var drv in DriveInfo.GetDrives())
             {
                 if (!drv.IsReady) continue;
                 string root = drv.RootDirectory.FullName;
-                foreach (var spec in new[]
+                foreach (var (sub, src, plat) in new[]
                 {
-                    ("Games", "مجلد ألعاب"),
-                    ("Game", "مجلد ألعاب"),
-                    ("Epic Games", "Epic Games"),
-                    ("XboxGames", "XboxGames"),
-                    ("Rockstar Games", "Rockstar")
+                    ("Games", "Local Games", "PC"),
+                    ("Game", "Local Games", "PC"),
+                    ("Rockstar Games", "Rockstar", "Rockstar"),
+                    ("Epic Games", "Epic", "Epic"),
+                    ("XboxGames", "Xbox", "Xbox")
                 })
                 {
-                    string p = System.IO.Path.Combine(root, spec.Item1);
-                    if (Directory.Exists(p)) roots.Add((p, spec.Item2));
+                    string p = Path.Combine(root, sub);
+                    if (Directory.Exists(p)) roots.Add((p, src, plat));
                 }
             }
         }
         catch { }
 
-        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         foreach (string sub in new[] { "Downloads", "Desktop" })
         {
-            string p = System.IO.Path.Combine(userProfile, sub);
-            if (Directory.Exists(p)) roots.Add((p, sub));
+            string p = Path.Combine(profile, sub);
+            if (Directory.Exists(p)) roots.Add((p, sub, "PC"));
         }
 
-        foreach (var rt in roots)
+        foreach (var (rootPath, source, platform) in roots)
         {
             try
             {
-                foreach (string dir in Directory.EnumerateDirectories(rt.Path).OrderBy(d => System.IO.Path.GetFileName(d)))
+                foreach (string dir in Directory.EnumerateDirectories(rootPath).OrderBy(Path.GetFileName))
                 {
-                    if (IsSelfLauncherFolder(dir)) continue;
-                    string fname = System.IO.Path.GetFileName(dir) ?? "";
-                    if (fname.StartsWith(".", StringComparison.Ordinal)) continue;
-                    if (fname.StartsWith("BilhubGames", StringComparison.OrdinalIgnoreCase) ||
-                        fname.StartsWith("bilhub-games", StringComparison.OrdinalIgnoreCase) ||
-                        fname.StartsWith("bilhub_games", StringComparison.OrdinalIgnoreCase) ||
-                        fname.StartsWith("dist_", StringComparison.OrdinalIgnoreCase)) continue;
+                    string folderName = Path.GetFileName(dir) ?? "";
+                    if (string.IsNullOrWhiteSpace(folderName) || folderName.StartsWith(".")) continue;
+                    if (IgnoredNamePrefixes.Any(prefix => folderName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))) continue;
                     if (!seen.Add(dir)) continue;
 
-                    string exe = PickMainExe(dir);
-                    if (!string.IsNullOrWhiteSpace(exe) && File.Exists(exe))
+                    string exe = FindBestExe(dir);
+                    if (string.IsNullOrWhiteSpace(exe)) continue;
+
+                    items.Add(new GameItem
                     {
-                        result.Add(new GameEntry
-                        {
-                            Name = fname,
-                            Path = dir,
-                            Exe = exe,
-                            EngineType = "تلقائي (Auto)",
-                            Source = rt.Source,
-                            IsSteam = false
-                        });
-                    }
+                        Name = folderName,
+                        Source = source,
+                        Platform = platform,
+                        FolderPath = dir,
+                        ExePath = exe,
+                        IsInstalled = true,
+                        SizeLabel = EstimateFolderSize(dir),
+                        LastPlayed = "Ready",
+                        Tagline = $"Detected in {source}",
+                        SmartNote = "Ready to run or push to Store"
+                    });
                 }
             }
             catch { }
         }
 
-        return result;
+        return items;
     }
 
-    public static void GrantFullPermissions(string targetDir, Action<string, string>? log = null)
+    private static List<string> GetSteamCommonDirs()
     {
+        var dirs = new List<string>();
+        var bases = new List<string>
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Steam")
+        };
+
         try
         {
-            Directory.CreateDirectory(targetDir);
-            var info = new DirectoryInfo(targetDir);
-            var security = info.GetAccessControl();
-            var currentUser = WindowsIdentity.GetCurrent().User;
-            if (currentUser != null)
+            foreach (var drv in DriveInfo.GetDrives())
             {
-                security.AddAccessRule(new FileSystemAccessRule(
-                    currentUser,
-                    FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                    PropagationFlags.None,
-                    AccessControlType.Allow
-                ));
-                info.SetAccessControl(security);
-            }
-            string userName = Environment.UserName;
-            if (!string.IsNullOrWhiteSpace(userName))
-            {
-                var psi = new ProcessStartInfo("icacls", "\"" + targetDir + "\" /grant \"" + userName + ":(OI)(CI)F\" /T /Q")
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using var proc = Process.Start(psi);
-                proc?.WaitForExit(4000);
+                if (!drv.IsReady) continue;
+                bases.Add(Path.Combine(drv.RootDirectory.FullName, "Steam"));
+                bases.Add(Path.Combine(drv.RootDirectory.FullName, "SteamLibrary"));
             }
         }
         catch { }
-    }
 
-    public static int HardenAndCleanGameDirectory(string gameDir, Action<string, string>? log = null)
-    {
-        if (!Directory.Exists(gameDir)) return 0;
-        int removedCount = 0;
-
-        foreach (string file in Directory.EnumerateFiles(gameDir, "*", SearchOption.AllDirectories))
+        foreach (string b in bases.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            string fname = System.IO.Path.GetFileName(file);
-            if (PureTrackerFiles.Contains(fname))
-            {
-                try
-                {
-                    File.SetAttributes(file, FileAttributes.Normal);
-                    File.Delete(file);
-                    removedCount++;
-                }
-                catch { }
-            }
+            string common = Path.Combine(b, "steamapps", "common");
+            if (Directory.Exists(common) && !dirs.Contains(common, StringComparer.OrdinalIgnoreCase))
+                dirs.Add(common);
         }
 
-        foreach (string dir in Directory.EnumerateDirectories(gameDir, "*", SearchOption.AllDirectories).OrderByDescending(d => d.Length).ToList())
-        {
-            string dname = System.IO.Path.GetFileName(dir);
-            if (TelemetryFolderNames.Any(t => string.Equals(dname, t, StringComparison.OrdinalIgnoreCase)))
-            {
-                try
-                {
-                    DeleteDirectorySafe(dir);
-                    removedCount++;
-                }
-                catch { }
-            }
-        }
-
-        var (savesDir, _) = PrepareSavesAndMods(gameDir, log);
-        string cleanCfg =
-            "# BILHUB GAMES - Native Launch Profile\n" +
-            "LocalSaveDirectory=" + savesDir + "\n";
-        File.WriteAllText(System.IO.Path.Combine(gameDir, "bilhub_local_profile.ini"), cleanCfg, Encoding.UTF8);
-
-        GrantFullPermissions(gameDir, log);
-        if (removedCount > 0)
-            log?.Invoke("تم تنظيف " + removedCount + " عنصر تتبع وضبط الصلاحيات", gameDir);
-
-        return removedCount;
+        return dirs;
     }
 
-    public static int CopyGameFilesToBilhubNamedFolder(string sourceGameDir, string bilhubDestDir, Action<string, string>? log = null)
+    private static string FindBestExe(string folderPath)
     {
-        string fullSrc = System.IO.Path.GetFullPath(sourceGameDir).TrimEnd('\\', '/');
-        string fullDst = System.IO.Path.GetFullPath(bilhubDestDir).TrimEnd('\\', '/');
-        if (string.Equals(fullSrc, fullDst, StringComparison.OrdinalIgnoreCase))
-            return 0;
-
-        Directory.CreateDirectory(fullDst);
-        int copied = 0;
-
-        foreach (string file in Directory.EnumerateFiles(fullSrc, "*", SearchOption.AllDirectories))
-        {
-            string rel = System.IO.Path.GetRelativePath(fullSrc, file);
-            string destFile = System.IO.Path.Combine(fullDst, rel);
-            string? destSubDir = System.IO.Path.GetDirectoryName(destFile);
-            if (!string.IsNullOrWhiteSpace(destSubDir))
-                Directory.CreateDirectory(destSubDir);
-
-            try { File.SetAttributes(file, FileAttributes.Normal); } catch { }
-            File.Copy(file, destFile, true);
-            copied++;
-        }
-
-        HardenAndCleanGameDirectory(fullDst, log);
-        log?.Invoke("تم نسخ ملفات اللعبة إلى المكتبة (" + copied + " ملف)", fullDst);
-        return copied;
-    }
-
-    public static string ExtractZipIntoBilhubLibrary(string zipFilePath, Action<string, string>? log = null)
-    {
-        string stem = SanitizeFileName(System.IO.Path.GetFileNameWithoutExtension(zipFilePath) ?? "ZipGame");
-        string tempExtract = System.IO.Path.Combine(GetBilhubGamesRoot(), ".tmp_extract_" + Guid.NewGuid().ToString("N")[..8]);
-        string destGameDir = System.IO.Path.Combine(GetBilhubGamesRoot(), stem);
-
         try
         {
-            Directory.CreateDirectory(tempExtract);
-            ZipFile.ExtractToDirectory(zipFilePath, tempExtract, true);
-
-            var subDirs = Directory.GetDirectories(tempExtract);
-            var topFiles = Directory.GetFiles(tempExtract);
-            string actualSource = (subDirs.Length == 1 && topFiles.Length == 0) ? subDirs[0] : tempExtract;
-
-            if (Directory.Exists(destGameDir))
-                DeleteDirectorySafe(destGameDir);
-
-            CopyGameFilesToBilhubNamedFolder(actualSource, destGameDir, log);
-            PrepareSavesAndMods(destGameDir, log);
-            log?.Invoke("تم فك ضغط ملف ZIP وإضافة اللعبة تلقائياً إلى المكتبة", destGameDir);
-            return destGameDir;
-        }
-        finally
-        {
-            try { if (Directory.Exists(tempExtract)) DeleteDirectorySafe(tempExtract); } catch { }
-        }
-    }
-
-    public static (string SavesDir, string ModsDir) PrepareSavesAndMods(string gameDir, Action<string, string>? log = null)
-    {
-        string savesDir = System.IO.Path.Combine(gameDir, "Saves");
-        string modsDir = System.IO.Path.Combine(gameDir, "Mods");
-        string appDataLocal = System.IO.Path.Combine(savesDir, "AppData_Local");
-        string appDataRoaming = System.IO.Path.Combine(savesDir, "AppData_Roaming");
-
-        Directory.CreateDirectory(savesDir);
-        Directory.CreateDirectory(modsDir);
-        Directory.CreateDirectory(appDataLocal);
-        Directory.CreateDirectory(appDataRoaming);
-
-        GrantFullPermissions(savesDir, log);
-        GrantFullPermissions(modsDir, log);
-        return (savesDir, modsDir);
-    }
-
-    public static void CopyDirectoryRecursive(string sourceDir, string destDir)
-    {
-        Directory.CreateDirectory(destDir);
-        foreach (string file in Directory.GetFiles(sourceDir))
-            File.Copy(file, System.IO.Path.Combine(destDir, System.IO.Path.GetFileName(file)), true);
-        foreach (string subDir in Directory.GetDirectories(sourceDir))
-            CopyDirectoryRecursive(subDir, System.IO.Path.Combine(destDir, System.IO.Path.GetFileName(subDir)));
-    }
-
-    public static void DeleteDirectorySafe(string dirPath)
-    {
-        if (!Directory.Exists(dirPath)) return;
-        foreach (string file in Directory.EnumerateFiles(dirPath, "*", SearchOption.AllDirectories))
-        {
-            try { File.SetAttributes(file, FileAttributes.Normal); } catch { }
-        }
-        Directory.Delete(dirPath, true);
-    }
-
-    public static string InstallMods(string gameDir, IEnumerable<string> modPaths, Action<string, string>? log = null)
-    {
-        var (_, modsDir) = PrepareSavesAndMods(gameDir, log);
-        foreach (string mp in modPaths)
-        {
-            if (string.IsNullOrWhiteSpace(mp)) continue;
-            if (File.Exists(mp))
-            {
-                if (string.Equals(System.IO.Path.GetExtension(mp), ".zip", StringComparison.OrdinalIgnoreCase))
+            var exes = Directory.EnumerateFiles(folderPath, "*.exe", SearchOption.AllDirectories)
+                .Where(p =>
                 {
-                    string extractDir = System.IO.Path.Combine(modsDir, System.IO.Path.GetFileNameWithoutExtension(mp));
-                    Directory.CreateDirectory(extractDir);
-                    ZipFile.ExtractToDirectory(mp, extractDir, true);
-                    log?.Invoke("تم فك ضغط المود داخل مجلد المودات", extractDir);
-                }
-                else
-                {
-                    string destFile = System.IO.Path.Combine(modsDir, System.IO.Path.GetFileName(mp));
-                    File.Copy(mp, destFile, true);
-                    log?.Invoke("تم إضافة ملف المود إلى اللعبة", destFile);
-                }
+                    string n = Path.GetFileName(p).ToLowerInvariant();
+                    return !n.Contains("unins") &&
+                           !n.Contains("setup") &&
+                           !n.Contains("crash") &&
+                           !n.Contains("redist") &&
+                           !n.Contains("unitycrashhandler") &&
+                           !n.Contains("bilhubgamesloader");
+                })
+                .OrderByDescending(p => new FileInfo(p).Length)
+                .ToList();
+
+            return exes.FirstOrDefault() ?? "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string EstimateFolderSize(string folderPath)
+    {
+        try
+        {
+            long bytes = 0;
+            int checkedCount = 0;
+            foreach (var f in Directory.EnumerateFiles(folderPath, "*", SearchOption.AllDirectories))
+            {
+                bytes += new FileInfo(f).Length;
+                checkedCount++;
+                if (checkedCount > 250) break;
             }
-            else if (Directory.Exists(mp))
+            double mb = bytes / (1024.0 * 1024.0);
+            return mb >= 1024 ? $"{mb / 1024.0:0.00} GB" : $"{mb:0.0} MB";
+        }
+        catch
+        {
+            return "—";
+        }
+    }
+
+    public static List<GameItem> GetBuiltInStoreCatalog()
+    {
+        return new List<GameItem>
+        {
+            // Steam titles
+            new()
             {
-                string destDir = System.IO.Path.Combine(modsDir, System.IO.Path.GetFileName(mp));
-                CopyDirectoryRecursive(mp, destDir);
-                log?.Invoke("تم نسخ مجلد المود إلى اللعبة", destDir);
+                Name = "DELTARUNE (Chapter 1-2)",
+                Source = "Steam",
+                Platform = "Steam",
+                SteamAppId = "1671210",
+                Category = "STEAM / RPG",
+                SizeLabel = "420.5 MB",
+                PriceLabel = "FREE",
+                RatingLabel = "Overwhelmingly Positive",
+                InStore = true,
+                KeepInSteam = true,
+                Tagline = "Classic Steam RPG adventure with crisp pixel art & memorable battles.",
+                SmartNote = "Option: Keep in Steam or add directly to Bilhub Store/Library"
+            },
+            new()
+            {
+                Name = "WorldBox - God Simulator",
+                Source = "Steam",
+                Platform = "Steam",
+                SteamAppId = "1206560",
+                Category = "STEAM / SANDBOX",
+                SizeLabel = "684.6 MB",
+                PriceLabel = "$19.99",
+                RatingLabel = "Overwhelmingly Positive",
+                InStore = true,
+                KeepInSteam = true,
+                Tagline = "Simulate kingdoms, civilizations, disasters, and creative worlds on Steam.",
+                SmartNote = "Smooth performance with low-spec & mod add-ons enabled"
+            },
+            // Rockstar titles
+            new()
+            {
+                Name = "Grand Theft Auto V Enhanced",
+                Source = "Rockstar",
+                Platform = "Rockstar",
+                Category = "ROCKSTAR / OPEN WORLD",
+                SizeLabel = "86.4 GB",
+                PriceLabel = "$29.99",
+                RatingLabel = "Very Positive",
+                InStore = true,
+                KeepInSteam = false,
+                Tagline = "Action-packed open world in Los Santos & Blaine County with story & online modes.",
+                SmartNote = "Rockstar catalog pick — tune graphics for smooth frame pacing"
+            },
+            new()
+            {
+                Name = "Red Dead Redemption 2",
+                Source = "Rockstar",
+                Platform = "Rockstar",
+                Category = "ROCKSTAR / STORY",
+                SizeLabel = "112.0 GB",
+                PriceLabel = "$39.99",
+                RatingLabel = "Overwhelmingly Positive",
+                InStore = true,
+                KeepInSteam = false,
+                Tagline = "Epic frontier story with rich world details, camp life, and dynamic encounters.",
+                SmartNote = "Rockstar catalog pick — smart preset optimizer available in Settings"
+            },
+            // Delisted / Removed from Steam titles
+            new()
+            {
+                Name = "Deadpool (Delisted Steam Classic)",
+                Source = "Delisted Steam",
+                Platform = "Removed from Steam",
+                Category = "DELISTED STEAM / ACTION",
+                SizeLabel = "6.8 GB",
+                PriceLabel = "ARCHIVE",
+                RatingLabel = "Very Positive (Delisted)",
+                InStore = true,
+                IsDelistedFromSteam = true,
+                Tagline = "Action-comedy title previously removed from the Steam store.",
+                SmartNote = "Removed from Steam — preserved inside Bilhub Store catalog"
+            },
+            new()
+            {
+                Name = "Spec Ops: The Line (Delisted Steam)",
+                Source = "Delisted Steam",
+                Platform = "Removed from Steam",
+                Category = "DELISTED STEAM / SHOOTER",
+                SizeLabel = "7.4 GB",
+                PriceLabel = "ARCHIVE",
+                RatingLabel = "Overwhelmingly Positive (Delisted)",
+                InStore = true,
+                IsDelistedFromSteam = true,
+                Tagline = "Story-driven military shooter delisted from Steam storefronts.",
+                SmartNote = "Removed from Steam — quick-link local EXE/ZIP anytime"
+            },
+            new()
+            {
+                Name = "Blur (Delisted Steam Racing)",
+                Source = "Delisted Steam",
+                Platform = "Removed from Steam",
+                Category = "DELISTED STEAM / RACING",
+                SizeLabel = "7.9 GB",
+                PriceLabel = "ARCHIVE",
+                RatingLabel = "Very Positive (Delisted)",
+                InStore = true,
+                IsDelistedFromSteam = true,
+                Tagline = "Arcade power-up racing game no longer listed on Steam.",
+                SmartNote = "Removed from Steam — archived in Bilhub Store"
             }
-        }
-        GrantFullPermissions(modsDir, log);
-        return modsDir;
-    }
-
-    public static string SanitizeFileName(string name)
-    {
-        var sb = new StringBuilder(name.Length);
-        foreach (char ch in name)
-        {
-            if (ch == '\\' || ch == '/' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|')
-                sb.Append('_');
-            else
-                sb.Append(ch);
-        }
-        string clean = sb.ToString().Trim();
-        return string.IsNullOrWhiteSpace(clean) ? "Game" : clean;
-    }
-
-    public static string ExportGameToZip(string gameDir, Action<string, string>? log = null)
-    {
-        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        string cleanName = SanitizeFileName(System.IO.Path.GetFileName(gameDir) ?? "Game");
-        string zipPath = System.IO.Path.Combine(desktop, cleanName + ".zip");
-        if (File.Exists(zipPath)) File.Delete(zipPath);
-        log?.Invoke("جاري ضغط مجلد اللعبة إلى ZIP", zipPath);
-        using (var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create))
-        {
-            foreach (string file in Directory.EnumerateFiles(gameDir, "*", SearchOption.AllDirectories))
-            {
-                if (string.Equals(System.IO.Path.GetFullPath(file), System.IO.Path.GetFullPath(zipPath), StringComparison.OrdinalIgnoreCase)) continue;
-                string rel = System.IO.Path.GetRelativePath(gameDir, file);
-                string entryName = System.IO.Path.Combine(cleanName, rel).Replace('\\', '/');
-                archive.CreateEntryFromFile(file, entryName, CompressionLevel.Optimal);
-            }
-        }
-        log?.Invoke("تم إنشاء ملف ZIP بنجاح", zipPath);
-        return zipPath;
-    }
-
-    public static void ApplyEnvToStartInfo(ProcessStartInfo psi, string savesDir, string modsDir, string engineType)
-    {
-        if (psi.UseShellExecute) return;
-        string appDataLocal = System.IO.Path.Combine(savesDir, "AppData_Local");
-        string appDataRoaming = System.IO.Path.Combine(savesDir, "AppData_Roaming");
-        Directory.CreateDirectory(appDataLocal);
-        Directory.CreateDirectory(appDataRoaming);
-
-        psi.Environment["LOCALAPPDATA"] = appDataLocal;
-        psi.Environment["APPDATA"] = appDataRoaming;
-        psi.Environment["LOCAL_GAME_SAVES"] = savesDir;
-        psi.Environment["BILHUB_SAVES_DIR"] = savesDir;
-        psi.Environment["BILHUB_MODS_DIR"] = modsDir;
-        psi.Environment["BILHUB_ENGINE"] = engineType;
-        psi.Environment["SAVE_PATH"] = savesDir;
-    }
-
-    public static ProcessStartInfo BuildLaunchStartInfo(string targetPath, string workingDir, string savesDir, string modsDir, string engineType, string extraArgs)
-    {
-        string ext = System.IO.Path.GetExtension(targetPath).ToLowerInvariant();
-        ProcessStartInfo psi;
-
-        if (ext == ".py" || ext == ".pyw")
-        {
-            string pyBin = ext == ".pyw" ? "pythonw" : "python";
-            psi = new ProcessStartInfo(pyBin, "\"" + targetPath + "\" " + extraArgs)
-            {
-                WorkingDirectory = workingDir,
-                UseShellExecute = false
-            };
-        }
-        else if (ext == ".bat" || ext == ".cmd")
-        {
-            string args = string.IsNullOrWhiteSpace(extraArgs) ? "/c \"" + targetPath + "\"" : "/c \"\"" + targetPath + "\" " + extraArgs + "\"";
-            psi = new ProcessStartInfo("cmd.exe", args)
-            {
-                WorkingDirectory = workingDir,
-                UseShellExecute = false
-            };
-        }
-        else if (ext == ".ps1")
-        {
-            psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + targetPath + "\" " + extraArgs)
-            {
-                WorkingDirectory = workingDir,
-                UseShellExecute = false
-            };
-        }
-        else if (ext == ".html" || ext == ".htm")
-        {
-            psi = new ProcessStartInfo(targetPath)
-            {
-                WorkingDirectory = workingDir,
-                UseShellExecute = true
-            };
-        }
-        else
-        {
-            string engineArgs = engineType switch
-            {
-                "محرك Unity" => "-screen-fullscreen 0",
-                "محرك Unreal" => "-windowed",
-                _ => ""
-            };
-            string combinedArgs = (engineArgs + " " + extraArgs).Trim();
-            psi = new ProcessStartInfo(targetPath, combinedArgs)
-            {
-                WorkingDirectory = workingDir,
-                UseShellExecute = false
-            };
-        }
-
-        ApplyEnvToStartInfo(psi, savesDir, modsDir, engineType);
-        return psi;
-    }
-
-    public static string DescribeExitCode(int code)
-    {
-        unchecked
-        {
-            if (code == (int)0xC0000135)
-                return "0xC0000135 (مكتبة DLL مفقودة من مجلد اللعبة)";
-            if (code == (int)0xC000007B)
-                return "0xC000007B (تعارض معمارية 32/64 بت أو مكتبات DirectX / VC++)";
-            if (code == (int)0xC0000005)
-                return "0xC0000005 (خطأ وصول للذاكرة داخل اللعبة)";
-        }
-        return "0x" + code.ToString("X8") + " (" + code + ")";
+        };
     }
 }
 
-public sealed class MainForm : Form
+internal sealed class SteamMainFormV2 : Form
 {
-    private readonly EventWaitHandle? _closeExistingEvent;
-    private System.Windows.Forms.Timer? _closeSignalWatcher;
+    private readonly Color _bgOuter = Color.FromArgb(23, 26, 33);
+    private readonly Color _bgSidebar = Color.FromArgb(27, 31, 39);
+    private readonly Color _bgPanel = Color.FromArgb(30, 35, 44);
+    private readonly Color _bgRowSelected = Color.FromArgb(50, 62, 79);
+    private readonly Color _steamBlue = Color.FromArgb(26, 159, 255);
+    private readonly Color _steamCyan = Color.FromArgb(102, 192, 244);
+    private readonly Color _textBright = Color.FromArgb(236, 241, 246);
+    private readonly Color _textMuted = Color.FromArgb(143, 152, 160);
 
-    // Refined obsidian-slate gaming palette with cyan/gold accents and clean borders
-    private readonly Color _bg = Color.FromArgb(11, 15, 23);
-    private readonly Color _panel = Color.FromArgb(17, 24, 39);
-    private readonly Color _card = Color.FromArgb(24, 33, 51);
-    private readonly Color _cardHover = Color.FromArgb(33, 45, 69);
-    private readonly Color _steamBlue = Color.FromArgb(14, 165, 233);
-    private readonly Color _steamCyan = Color.FromArgb(56, 189, 248);
-    private readonly Color _gold = Color.FromArgb(250, 204, 21);
-    private readonly Color _emerald = Color.FromArgb(16, 185, 129);
-    private readonly Color _rose = Color.FromArgb(244, 63, 94);
-    private readonly Color _border = Color.FromArgb(51, 65, 85);
-    private readonly Color _text = Color.FromArgb(248, 250, 252);
-    private readonly Color _muted = Color.FromArgb(148, 163, 184);
+    private readonly SaveData _save;
+    private readonly Icon _appIcon;
+    private readonly Image _appIconImage;
+    private readonly List<GameItem> _libraryGames = new();
+    private readonly List<GameItem> _storeCatalog = new();
 
-    private List<GameEntry> _libraryGames = new();
-    private List<GameEntry> _filteredLibraryGames = new();
-    private GameEntry? _selectedLibraryGame;
-    private bool _onlyFavoritesFilter = false;
+    private readonly Timer _animTimer;
+    private double _animPhase = 0.0;
+    private float _slideOffset = 0.0f;
+    private string _lastBannerKey = "";
+    private Bitmap? _currentBannerBmp;
 
-    private List<GameEntry> _detectedGames = new();
-    private List<GameEntry> _filteredDetectedGames = new();
-    private GameEntry? _selectedDetectedGame;
+    private string _activeTab = "LIBRARY";
+    private string _storeFilter = "All Store";
+    private string _searchQuery = "";
+    private GameItem? _selectedGame;
 
-    private FileSystemWatcher? _libraryWatcher;
-    private System.Windows.Forms.Timer? _debounceRefreshTimer;
+    // Top bar
+    private readonly Panel _topNav;
+    private readonly Label _lblTabStore;
+    private readonly Label _lblTabLibrary;
+    private readonly Label _lblTabSettings;
+    private readonly Panel _tabUnderline;
+    private readonly Label _lblUserBadge;
 
-    private Panel _mainContent = null!;
-    private Panel _viewLibrary = null!;
-    private Panel _viewStore = null!;
-    private Panel _viewSettings = null!;
-    private Panel _viewLog = null!;
+    // Sidebar
+    private readonly Panel _sidebar;
+    private readonly ComboBox _cmbFilter;
+    private readonly TextBox _txtSearch;
+    private readonly Label _lblCategoryHeader;
+    private readonly ListBox _lstGames;
 
-    private Button _btnTabLib = null!;
-    private Button _btnTabStore = null!;
-    private Button _btnTabSettings = null!;
-    private Button _btnTabLog = null!;
-    private Button _btnFavFilter = null!;
+    // Main stage
+    private readonly Panel _mainStage;
+    private readonly PictureBox _heroBanner;
+    private readonly Panel _actionBar;
+    private readonly Button _btnPrimary;
+    private readonly Button _btnStoreOrSteam;
+    private readonly Label _lblStat1Title;
+    private readonly Label _lblStat1Val;
+    private readonly Label _lblStat2Title;
+    private readonly Label _lblStat2Val;
+    private readonly Label _lblStat3Title;
+    private readonly Label _lblStat3Val;
+    private readonly Label _lblStat4Title;
+    private readonly Label _lblStat4Val;
 
-    private TextBox _txtSearchLib = null!;
-    private ListBox _lstLibrary = null!;
-    private TextBox _txtSearchDetected = null!;
-    private ListBox _lstDetected = null!;
+    private readonly Panel _subNavBar;
+    private readonly Panel _workspaceCard;
+    private readonly Label _lblCardTitle;
+    private readonly Label _lblCardBody;
+    private readonly FlowLayoutPanel _addonsPanel;
 
-    private Panel _libShowcasePanel = null!;
-    private Panel _libEmptyPanel = null!;
-
-    private RichTextBox _rtbLog = null!;
-    private Label _lblHeroSource = null!;
-    private Label _lblHeroTitle = null!;
-    private Label _lblHeroPath = null!;
-    private Label _lblHeroExe = null!;
-    private Label _lblHeroEngine = null!;
-    private Label _lblHeroModsCount = null!;
-    private Label _lblHeroPlays = null!;
-    private Button _btnFavToggle = null!;
-    private TextBox _txtGameNotes = null!;
-
-    private Label _lblAddSource = null!;
-    private Label _lblAddTitle = null!;
-    private Label _lblAddPath = null!;
-    private Label _lblAddExe = null!;
-
-    private Label _lblSettingsGameName = null!;
-    private Label _lblSettingsGamePath = null!;
-    private ComboBox _cmbEngine = null!;
-    private TextBox _txtLaunchArgs = null!;
-    private CheckBox _chkHighPriority = null!;
-    private CheckBox _chkAutoFallback = null!;
-
-    public MainForm(EventWaitHandle? closeExistingEvent = null)
+    public SteamMainFormV2()
     {
-        _closeExistingEvent = closeExistingEvent;
-        Text = "بيل هاب قيمز";
-        Size = new Size(1260, 780);
-        MinimumSize = new Size(1020, 650);
+        _save = DataAndCatalogService.LoadSave();
+        _appIcon = VisualEngine.GetAppExeIcon();
+        _appIconImage = _appIcon.ToBitmap();
+
+        Text = "BILHUB — Steam Style Launcher & Smart Store";
+        Icon = _appIcon;
+        Size = new Size(1240, 760);
+        MinimumSize = new Size(1000, 640);
         StartPosition = FormStartPosition.CenterScreen;
-        RightToLeft = RightToLeft.Yes;
-        RightToLeftLayout = true;
-        BackColor = _bg;
-        ForeColor = _text;
+        BackColor = _bgOuter;
+        ForeColor = _textBright;
         Font = new Font("Segoe UI", 9.5f);
         DoubleBuffered = true;
 
-        BuildUi();
-        SetupCloseExistingInstanceWatcher();
-        SetupLiveLibraryWatcher();
-        RefreshAllLists();
-        SwitchTab("library");
-    }
-
-    private void SetupCloseExistingInstanceWatcher()
-    {
-        if (_closeExistingEvent == null) return;
-        _closeSignalWatcher = new System.Windows.Forms.Timer { Interval = 120 };
-        _closeSignalWatcher.Tick += (_, _) =>
-        {
-            if (_closeExistingEvent.WaitOne(0))
-            {
-                _closeSignalWatcher.Stop();
-                Close();
-            }
-        };
-        _closeSignalWatcher.Start();
-    }
-
-    private void SetupLiveLibraryWatcher()
-    {
-        try
-        {
-            string root = GameEngine.GetBilhubGamesRoot();
-            _debounceRefreshTimer = new System.Windows.Forms.Timer { Interval = 350 };
-            _debounceRefreshTimer.Tick += (_, _) =>
-            {
-                _debounceRefreshTimer.Stop();
-                GameEngine.RemoveDeletedGamesFromDb();
-                _libraryGames = GameEngine.ScanBilhubLibraryGames();
-                ApplyLibraryFilter();
-                Log("تم تحديث المكتبة تلقائياً.");
-            };
-
-            _libraryWatcher = new FileSystemWatcher(root)
-            {
-                NotifyFilter = NotifyFilters.DirectoryName | NotifyFilters.FileName,
-                IncludeSubdirectories = false,
-                EnableRaisingEvents = true
-            };
-
-            FileSystemEventHandler onFsChanged = (_, _) =>
-            {
-                if (IsDisposed || !IsHandleCreated) return;
-                BeginInvoke(() => { _debounceRefreshTimer?.Stop(); _debounceRefreshTimer?.Start(); });
-            };
-
-            RenamedEventHandler onFsRenamed = (_, _) =>
-            {
-                if (IsDisposed || !IsHandleCreated) return;
-                BeginInvoke(() => { _debounceRefreshTimer?.Stop(); _debounceRefreshTimer?.Start(); });
-            };
-
-            _libraryWatcher.Created += onFsChanged;
-            _libraryWatcher.Deleted += onFsChanged;
-            _libraryWatcher.Renamed += onFsRenamed;
-        }
-        catch { }
-    }
-
-    protected override void OnFormClosed(FormClosedEventArgs e)
-    {
-        try
-        {
-            _closeSignalWatcher?.Dispose();
-            _libraryWatcher?.Dispose();
-            _debounceRefreshTimer?.Dispose();
-        }
-        catch { }
-        base.OnFormClosed(e);
-    }
-
-    private Panel MakeCard(int height, Padding? padding = null)
-    {
-        var pnl = new Panel
+        // Top Navigation Bar: STORE | LIBRARY | SETTINGS (with animated underline & EXE icon badge)
+        _topNav = new Panel
         {
             Dock = DockStyle.Top,
-            Height = height,
-            BackColor = _card,
-            Padding = padding ?? new Padding(18, 14, 18, 14)
+            Height = 70,
+            BackColor = Color.FromArgb(23, 26, 33)
         };
-        pnl.Paint += (_, e) =>
+
+        var pbExeBadge = new PictureBox
         {
-            using var pen = new Pen(_border, 1f);
-            e.Graphics.DrawRectangle(pen, 0, 0, pnl.Width - 1, pnl.Height - 1);
-            using var accentPen = new Pen(Color.FromArgb(90, _steamCyan), 2f);
-            e.Graphics.DrawLine(accentPen, 1, 1, pnl.Width - 2, 1);
+            Image = _appIconImage,
+            SizeMode = PictureBoxSizeMode.Zoom,
+            Size = new Size(36, 36),
+            Location = new Point(16, 16),
+            Cursor = Cursors.Hand
         };
-        return pnl;
+        pbExeBadge.Click += (_, _) => SwitchTab("LIBRARY");
+
+        var btnBack = new Label
+        {
+            Text = "←",
+            Location = new Point(62, 18),
+            Size = new Size(28, 32),
+            TextAlign = ContentAlignment.MiddleCenter,
+            ForeColor = _textMuted,
+            Font = new Font("Segoe UI", 13, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        btnBack.Click += (_, _) => SwitchTab("LIBRARY");
+
+        var btnForward = new Label
+        {
+            Text = "→",
+            Location = new Point(92, 18),
+            Size = new Size(28, 32),
+            TextAlign = ContentAlignment.MiddleCenter,
+            ForeColor = _textMuted,
+            Font = new Font("Segoe UI", 13, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        btnForward.Click += (_, _) => SwitchTab("STORE");
+
+        _lblTabStore = MakeTopTab("STORE", 138, 86, () => SwitchTab("STORE"));
+        _lblTabLibrary = MakeTopTab("LIBRARY", 232, 98, () => SwitchTab("LIBRARY"));
+        _lblTabSettings = MakeTopTab("SETTINGS", 338, 106, () => SwitchTab("SETTINGS"));
+
+        _tabUnderline = new Panel
+        {
+            Location = new Point(232, 50),
+            Size = new Size(98, 3),
+            BackColor = _steamCyan
+        };
+
+        _lblUserBadge = new Label
+        {
+            Text = $"▾  {_save.Username}",
+            Location = new Point(Width - 210, 22),
+            Size = new Size(180, 26),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            TextAlign = ContentAlignment.MiddleRight,
+            ForeColor = _steamCyan,
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        _lblUserBadge.Click += (_, _) => SwitchTab("SETTINGS");
+
+        _topNav.Controls.AddRange(new Control[]
+        {
+            pbExeBadge, btnBack, btnForward,
+            _lblTabStore, _lblTabLibrary, _lblTabSettings,
+            _tabUnderline, _lblUserBadge
+        });
+
+        // Bottom Bar
+        var bottomBar = new Panel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 36,
+            BackColor = Color.FromArgb(20, 23, 29)
+        };
+
+        var btnAddBottom = new Label
+        {
+            Text = "+  Add a Game",
+            Location = new Point(14, 6),
+            Size = new Size(135, 24),
+            ForeColor = Color.FromArgb(195, 204, 214),
+            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        btnAddBottom.Click += (_, _) => AddGameFromDisk();
+
+        var btnRescanBottom = new Label
+        {
+            Text = "⟳  Rescan & Engine Sync",
+            Location = new Point(Width / 2 - 105, 6),
+            Size = new Size(210, 24),
+            Anchor = AnchorStyles.Top,
+            TextAlign = ContentAlignment.MiddleCenter,
+            ForeColor = _textMuted,
+            Font = new Font("Segoe UI", 9f),
+            Cursor = Cursors.Hand
+        };
+        btnRescanBottom.Click += (_, _) => ReloadAll();
+
+        var btnEngineBottom = new Label
+        {
+            Text = "Engine & Add-ons",
+            Location = new Point(Width - 175, 6),
+            Size = new Size(160, 24),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            TextAlign = ContentAlignment.MiddleRight,
+            ForeColor = _steamCyan,
+            Font = new Font("Segoe UI", 9f),
+            Cursor = Cursors.Hand
+        };
+        btnEngineBottom.Click += (_, _) => SwitchTab("SETTINGS");
+
+        bottomBar.Controls.AddRange(new Control[] { btnAddBottom, btnRescanBottom, btnEngineBottom });
+
+        // Left Sidebar
+        _sidebar = new Panel
+        {
+            Dock = DockStyle.Left,
+            Width = 270,
+            BackColor = _bgSidebar
+        };
+
+        var btnHome = new Button
+        {
+            Text = "Home",
+            Location = new Point(12, 10),
+            Size = new Size(246, 30),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(37, 43, 54),
+            ForeColor = _textBright,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        btnHome.FlatAppearance.BorderSize = 0;
+        btnHome.Click += (_, _) => SwitchTab("LIBRARY");
+
+        _cmbFilter = new ComboBox
+        {
+            Location = new Point(12, 46),
+            Size = new Size(246, 26),
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            BackColor = Color.FromArgb(37, 43, 54),
+            ForeColor = _textBright,
+            FlatStyle = FlatStyle.Flat,
+            Font = new Font("Segoe UI", 9f)
+        };
+        _cmbFilter.Items.AddRange(new object[]
+        {
+            "Games",
+            "All Store",
+            "Steam",
+            "Rockstar",
+            "Delisted Steam"
+        });
+        _cmbFilter.SelectedIndex = 0;
+        _cmbFilter.SelectedIndexChanged += (_, _) =>
+        {
+            string val = _cmbFilter.SelectedItem?.ToString() ?? "Games";
+            if (val == "All Store" || val == "Steam" || val == "Rockstar" || val == "Delisted Steam")
+            {
+                _storeFilter = val;
+                SwitchTab("STORE");
+            }
+            else
+            {
+                SwitchTab("LIBRARY");
+            }
+        };
+
+        _txtSearch = new TextBox
+        {
+            Location = new Point(12, 78),
+            Size = new Size(246, 26),
+            BackColor = Color.FromArgb(20, 23, 29),
+            ForeColor = _textBright,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = new Font("Segoe UI", 9.5f)
+        };
+        _txtSearch.TextChanged += (_, _) =>
+        {
+            _searchQuery = _txtSearch.Text.Trim();
+            RefreshList();
+        };
+
+        _lblCategoryHeader = new Label
+        {
+            Text = "▾  UNCATEGORIZED",
+            Location = new Point(14, 112),
+            Size = new Size(240, 22),
+            ForeColor = _textMuted,
+            Font = new Font("Segoe UI", 8.5f, FontStyle.Bold)
+        };
+
+        _lstGames = new ListBox
+        {
+            Location = new Point(10, 136),
+            Size = new Size(250, 470),
+            Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left,
+            BackColor = _bgSidebar,
+            ForeColor = _textBright,
+            BorderStyle = BorderStyle.None,
+            DrawMode = DrawMode.OwnerDrawFixed,
+            ItemHeight = 30,
+            Font = new Font("Segoe UI", 9.5f)
+        };
+        _lstGames.DrawItem += OnDrawGameItem;
+        _lstGames.SelectedIndexChanged += (_, _) => OnItemSelected();
+
+        _sidebar.Controls.AddRange(new Control[] { btnHome, _cmbFilter, _txtSearch, _lblCategoryHeader, _lstGames });
+
+        // Main Stage
+        _mainStage = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = _bgPanel
+        };
+
+        _heroBanner = new PictureBox
+        {
+            Location = new Point(0, 0),
+            Size = new Size(_mainStage.Width, 225),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            SizeMode = PictureBoxSizeMode.StretchImage,
+            BackColor = Color.FromArgb(24, 34, 48)
+        };
+
+        _actionBar = new Panel
+        {
+            Location = new Point(0, 225),
+            Size = new Size(_mainStage.Width, 62),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = Color.FromArgb(34, 40, 50)
+        };
+
+        _btnPrimary = new Button
+        {
+            Text = "▶  PLAY",
+            Location = new Point(18, 11),
+            Size = new Size(155, 40),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = _steamBlue,
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        _btnPrimary.FlatAppearance.BorderSize = 0;
+        _btnPrimary.Click += (_, _) => OnPrimaryClicked();
+
+        _btnStoreOrSteam = new Button
+        {
+            Text = "Store / Steam",
+            Location = new Point(183, 14),
+            Size = new Size(155, 34),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(52, 62, 78),
+            ForeColor = _textBright,
+            Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        _btnStoreOrSteam.FlatAppearance.BorderSize = 0;
+        _btnStoreOrSteam.Click += (_, _) => OnStoreOrSteamActionClicked();
+
+        (_lblStat1Title, _lblStat1Val) = MakeStatPair(_actionBar, 355, "SOURCE", "Steam");
+        (_lblStat2Title, _lblStat2Val) = MakeStatPair(_actionBar, 475, "SIZE / PRICE", "—");
+        (_lblStat3Title, _lblStat3Val) = MakeStatPair(_actionBar, 595, "STEAM MODE", "Auto");
+        (_lblStat4Title, _lblStat4Val) = MakeStatPair(_actionBar, 725, "ENGINE", "Active");
+
+        _actionBar.Controls.AddRange(new Control[] { _btnPrimary, _btnStoreOrSteam });
+
+        // Quick Store / Filter / Add-on Strip
+        _subNavBar = new Panel
+        {
+            Location = new Point(0, 287),
+            Size = new Size(_mainStage.Width, 38),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = Color.FromArgb(27, 31, 39)
+        };
+
+        string[] quickChips = { "All Store", "Steam", "Rockstar", "Delisted Steam", "+ Add to Store", "Settings & Engine" };
+        int qx = 16;
+        foreach (string chip in quickChips)
+        {
+            var lbl = new Label
+            {
+                Text = chip,
+                Location = new Point(qx, 9),
+                Size = new Size(118, 22),
+                ForeColor = _textMuted,
+                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            string cText = chip;
+            lbl.Click += (_, _) =>
+            {
+                if (cText == "+ Add to Store") AddSelectedOrNewToStore();
+                else if (cText == "Settings & Engine") SwitchTab("SETTINGS");
+                else
+                {
+                    _storeFilter = cText;
+                    SwitchTab("STORE");
+                }
+            };
+            _subNavBar.Controls.Add(lbl);
+            qx += 124;
+        }
+
+        // Lower Card: Details + Add-ons & Engine Controls
+        _workspaceCard = new Panel
+        {
+            Location = new Point(18, 338),
+            Size = new Size(_mainStage.Width - 36, 255),
+            Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = Color.FromArgb(24, 28, 36)
+        };
+
+        _lblCardTitle = new Label
+        {
+            Text = "SMART STORE & ENGINE OVERVIEW",
+            Location = new Point(16, 12),
+            Size = new Size(_workspaceCard.Width - 32, 22),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            ForeColor = _steamCyan,
+            Font = new Font("Segoe UI", 10f, FontStyle.Bold)
+        };
+
+        _lblCardBody = new Label
+        {
+            Text = "",
+            Location = new Point(16, 38),
+            Size = new Size(_workspaceCard.Width - 32, 110),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            ForeColor = Color.FromArgb(210, 219, 229),
+            Font = new Font("Segoe UI", 9.5f)
+        };
+
+        _addonsPanel = new FlowLayoutPanel
+        {
+            Location = new Point(16, 156),
+            Size = new Size(_workspaceCard.Width - 32, 85),
+            Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+            BackColor = Color.FromArgb(20, 24, 31),
+            Padding = new Padding(8)
+        };
+
+        AddAddonButton("FPS Boost Add-on", () => ToggleAddon("FPS Boost Add-on"));
+        AddAddonButton("Mod & Save Guard", () => ToggleAddon("Mod & Save Guard"));
+        AddAddonButton("Steam Launch Link", () => ToggleSteamProtocol());
+        AddAddonButton("Clean Temp Build", () => CleanTempFilesNow());
+        AddAddonButton("Import Game ZIP/EXE", () => AddGameFromDisk());
+
+        _workspaceCard.Controls.AddRange(new Control[] { _lblCardTitle, _lblCardBody, _addonsPanel });
+
+        _mainStage.Controls.AddRange(new Control[] { _heroBanner, _actionBar, _subNavBar, _workspaceCard });
+
+        Controls.Add(_mainStage);
+        Controls.Add(_sidebar);
+        Controls.Add(bottomBar);
+        Controls.Add(_topNav);
+
+        // Smooth animation timer (~40fps) for hero waves, tab underline & slide transitions
+        _animTimer = new Timer { Interval = 25 };
+        _animTimer.Tick += (_, _) => OnAnimationTick();
+
+        Load += (_, _) =>
+        {
+            ReloadAll();
+            _animTimer.Start();
+        };
     }
 
-    private Button MakeButton(string text, EventHandler onClick, Color bg, Color fg, int width = 0, int height = 38, bool bold = true, Color? borderColor = null)
+    private Label MakeTopTab(string text, int x, int width, Action onClick)
     {
-        var btn = new Button
+        var lbl = new Label
         {
             Text = text,
-            BackColor = bg,
-            ForeColor = fg,
-            FlatStyle = FlatStyle.Flat,
-            Font = new Font("Segoe UI", bold ? 9.5f : 9f, bold ? FontStyle.Bold : FontStyle.Regular),
-            Cursor = Cursors.Hand,
-            Height = height,
-            UseVisualStyleBackColor = false
+            Location = new Point(x, 20),
+            Size = new Size(width, 26),
+            TextAlign = ContentAlignment.MiddleCenter,
+            ForeColor = _textBright,
+            Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
+            Cursor = Cursors.Hand
         };
-        if (width > 0) btn.Width = width;
-        btn.FlatAppearance.BorderSize = 1;
-        btn.FlatAppearance.BorderColor = borderColor ?? _border;
-        btn.FlatAppearance.MouseOverBackColor = Color.FromArgb(
-            Math.Min(255, bg.R + 18),
-            Math.Min(255, bg.G + 18),
-            Math.Min(255, bg.B + 24)
-        );
-        btn.Click += onClick;
-        return btn;
+        lbl.Click += (_, _) => onClick();
+        return lbl;
     }
 
-    private void BuildUi()
+    private (Label Title, Label Val) MakeStatPair(Panel parent, int x, string title, string val)
     {
-        // 1) Top Steam-style header bar
-        var headerBar = new Panel { Dock = DockStyle.Top, Height = 58, BackColor = _panel, Padding = new Padding(22, 0, 22, 0) };
-        var lblBrand = new Label
+        var t = new Label
         {
-            Text = "بيل هاب قيمز",
-            Dock = DockStyle.Right,
-            Width = 185,
-            TextAlign = ContentAlignment.MiddleRight,
-            Font = new Font("Segoe UI", 16f, FontStyle.Bold),
-            ForeColor = _gold
+            Text = title,
+            Location = new Point(x, 10),
+            Size = new Size(125, 16),
+            ForeColor = _textMuted,
+            Font = new Font("Segoe UI", 7.5f, FontStyle.Bold)
         };
-        var lblSub = new Label
+        var v = new Label
         {
-            Text = "مشغّل الألعاب وإدارة الحفظ والمودات  •  STEAM SYNC",
-            Dock = DockStyle.Left,
-            Width = 370,
-            TextAlign = ContentAlignment.MiddleLeft,
-            ForeColor = _steamCyan,
+            Text = val,
+            Location = new Point(x, 26),
+            Size = new Size(135, 22),
+            ForeColor = _textBright,
             Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
         };
-        headerBar.Controls.Add(lblSub);
-        headerBar.Controls.Add(lblBrand);
-
-        // 2) Navigation & quick action bar
-        var navBar = new Panel { Dock = DockStyle.Top, Height = 54, BackColor = _bg, Padding = new Padding(16, 8, 16, 8) };
-
-        _btnTabLib = MakeButton("المكتبة", (_, _) => SwitchTab("library"), _steamBlue, Color.White, 118, 36, true, _steamCyan);
-        _btnTabStore = MakeButton("المتجر", (_, _) => SwitchTab("store"), _card, _text, 118, 36, true);
-        _btnTabSettings = MakeButton("الإعدادات", (_, _) => SwitchTab("settings"), _card, _text, 124, 36, true);
-        _btnTabLog = MakeButton("السجل", (_, _) => SwitchTab("log"), _card, _text, 108, 36, true);
-
-        _btnTabLib.Dock = DockStyle.Right;
-        _btnTabStore.Dock = DockStyle.Right;
-        _btnTabSettings.Dock = DockStyle.Right;
-        _btnTabLog.Dock = DockStyle.Right;
-
-        var btnAddZip = MakeButton("+ إضافة ZIP", OnAddGameFromZip, _steamBlue, Color.White, 124, 36, true, _steamCyan);
-        var btnChooseFolder = MakeButton("+ مجلد لعبة", OnChooseCustomFolder, _gold, Color.FromArgb(15, 23, 42), 124, 36, true, _gold);
-        var btnRunAnyFile = MakeButton("تشغيل ملف", OnLaunchAnyFileOrScript, _emerald, Color.FromArgb(10, 20, 16), 118, 36, true, _emerald);
-        var btnRefresh = MakeButton("↻ تحديث", (_, _) => RefreshAllLists(), _card, _text, 96, 36, false);
-
-        btnAddZip.Dock = DockStyle.Left;
-        btnChooseFolder.Dock = DockStyle.Left;
-        btnRunAnyFile.Dock = DockStyle.Left;
-        btnRefresh.Dock = DockStyle.Left;
-
-        navBar.Controls.Add(btnAddZip);
-        navBar.Controls.Add(new Panel { Dock = DockStyle.Left, Width = 6 });
-        navBar.Controls.Add(btnChooseFolder);
-        navBar.Controls.Add(new Panel { Dock = DockStyle.Left, Width = 6 });
-        navBar.Controls.Add(btnRunAnyFile);
-        navBar.Controls.Add(new Panel { Dock = DockStyle.Left, Width = 6 });
-        navBar.Controls.Add(btnRefresh);
-
-        navBar.Controls.Add(_btnTabLog);
-        navBar.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
-        navBar.Controls.Add(_btnTabSettings);
-        navBar.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
-        navBar.Controls.Add(_btnTabStore);
-        navBar.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
-        navBar.Controls.Add(_btnTabLib);
-
-        _mainContent = new Panel { Dock = DockStyle.Fill, BackColor = _bg, Padding = new Padding(16, 6, 16, 16) };
-        BuildLibraryView();
-        BuildStoreView();
-        BuildSettingsView();
-        BuildLogView();
-
-        _mainContent.Controls.Add(_viewLibrary);
-        _mainContent.Controls.Add(_viewStore);
-        _mainContent.Controls.Add(_viewSettings);
-        _mainContent.Controls.Add(_viewLog);
-
-        Controls.Add(_mainContent);
-        Controls.Add(navBar);
-        Controls.Add(headerBar);
+        parent.Controls.AddRange(new Control[] { t, v });
+        return (t, v);
     }
 
-    private void BuildLibraryView()
+    private void AddAddonButton(string label, Action onClick)
     {
-        _viewLibrary = new Panel { Dock = DockStyle.Fill, BackColor = _bg };
-
-        var sidebar = new Panel { Dock = DockStyle.Right, Width = 315, BackColor = _panel, Padding = new Padding(14) };
-        sidebar.Paint += (_, e) =>
+        var b = new Button
         {
-            using var pen = new Pen(_border, 1f);
-            e.Graphics.DrawRectangle(pen, 0, 0, sidebar.Width - 1, sidebar.Height - 1);
-        };
-
-        var libHeaderRow = new Panel { Dock = DockStyle.Top, Height = 34 };
-        var lblGamesHeader = new Label { Text = "ألعاب المكتبة", Dock = DockStyle.Right, Width = 150, Font = new Font("Segoe UI", 11.5f, FontStyle.Bold), ForeColor = Color.White, TextAlign = ContentAlignment.MiddleRight };
-        _btnFavFilter = MakeButton("★ المفضلة", OnToggleFavoritesFilter, _card, _muted, 110, 30, true);
-        _btnFavFilter.Dock = DockStyle.Left;
-        libHeaderRow.Controls.Add(_btnFavFilter);
-        libHeaderRow.Controls.Add(lblGamesHeader);
-
-        _txtSearchLib = new TextBox { Dock = DockStyle.Top, Height = 32, BackColor = _bg, ForeColor = _text, BorderStyle = BorderStyle.FixedSingle, PlaceholderText = "ابحث عن لعبة..." };
-        _txtSearchLib.TextChanged += (_, _) => ApplyLibraryFilter();
-
-        _lstLibrary = new ListBox
-        {
-            Dock = DockStyle.Fill,
-            BackColor = _card,
-            ForeColor = _text,
-            BorderStyle = BorderStyle.None,
-            Font = new Font("Segoe UI", 10.5f),
-            ItemHeight = 36,
-            DrawMode = DrawMode.OwnerDrawFixed,
-            IntegralHeight = false
-        };
-        _lstLibrary.DrawItem += (_, e) =>
-        {
-            if (e.Index < 0 || e.Index >= _filteredLibraryGames.Count) return;
-            var item = _filteredLibraryGames[e.Index];
-            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-            using var bgBrush = new SolidBrush(selected ? _steamBlue : _card);
-            e.Graphics.FillRectangle(bgBrush, e.Bounds);
-
-            string prefix = item.Favorite ? "★ " : "";
-            TextRenderer.DrawText(
-                e.Graphics,
-                prefix + item.Name,
-                new Font(e.Font ?? Font, selected ? FontStyle.Bold : FontStyle.Regular),
-                new Rectangle(e.Bounds.X + 10, e.Bounds.Y + 4, e.Bounds.Width - 20, e.Bounds.Height - 8),
-                selected ? Color.White : _text,
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
-            );
-        };
-        _lstLibrary.SelectedIndexChanged += (_, _) =>
-        {
-            int idx = _lstLibrary.SelectedIndex;
-            if (idx >= 0 && idx < _filteredLibraryGames.Count)
-                SelectLibraryGame(_filteredLibraryGames[idx]);
-            else
-                ClearLibrarySelection();
-        };
-
-        sidebar.Controls.Add(_lstLibrary);
-        sidebar.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 8 });
-        sidebar.Controls.Add(_txtSearchLib);
-        sidebar.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 8 });
-        sidebar.Controls.Add(libHeaderRow);
-
-        var rightHost = new Panel { Dock = DockStyle.Fill, BackColor = _panel };
-        rightHost.Paint += (_, e) =>
-        {
-            using var pen = new Pen(_border, 1f);
-            e.Graphics.DrawRectangle(pen, 0, 0, rightHost.Width - 1, rightHost.Height - 1);
-        };
-
-        _libEmptyPanel = new Panel { Dock = DockStyle.Fill, BackColor = _panel, Padding = new Padding(36) };
-        var emptyCard = MakeCard(220, new Padding(24));
-        var lblEmptyTitle = new Label { Text = "لم يتم تحديد لعبة", Dock = DockStyle.Top, Height = 36, Font = new Font("Segoe UI", 15.5f, FontStyle.Bold), ForeColor = Color.White, TextAlign = ContentAlignment.MiddleCenter };
-        var lblEmptyDesc = new Label
-        {
-            Text = "اختر لعبة من القائمة، أو أضف مجلد لعبة أو ملف ZIP للبدء.",
-            Dock = DockStyle.Top,
-            Height = 40,
-            Font = new Font("Segoe UI", 10f),
-            ForeColor = _muted,
-            TextAlign = ContentAlignment.MiddleCenter
-        };
-        var btnGoStore = MakeButton("+ المتجر والإضافة", (_, _) => SwitchTab("store"), _steamBlue, Color.White, 190, 40, true, _steamCyan);
-        var btnWrap = new Panel { Dock = DockStyle.Top, Height = 54, Padding = new Padding(0, 8, 0, 0) };
-        btnGoStore.Location = new Point((emptyCard.Width - 190) / 2, 8);
-        btnWrap.Resize += (_, _) => { btnGoStore.Left = Math.Max(0, (btnWrap.Width - btnGoStore.Width) / 2); };
-        btnWrap.Controls.Add(btnGoStore);
-
-        emptyCard.Controls.Add(btnWrap);
-        emptyCard.Controls.Add(lblEmptyDesc);
-        emptyCard.Controls.Add(lblEmptyTitle);
-        _libEmptyPanel.Controls.Add(emptyCard);
-
-        _libShowcasePanel = new Panel { Dock = DockStyle.Fill, BackColor = _panel, Visible = false };
-
-        // Non-overlapping stacked children inside banner (DockStyle.Top with exact heights)
-        var banner = new Panel { Dock = DockStyle.Top, Height = 128, BackColor = Color.FromArgb(24, 34, 52), Padding = new Padding(22, 14, 22, 12) };
-        _lblHeroSource = new Label { Text = "بيل هاب قيمز", Dock = DockStyle.Top, Height = 22, Font = new Font("Segoe UI", 9f, FontStyle.Bold), ForeColor = _gold, TextAlign = ContentAlignment.MiddleRight };
-        _lblHeroTitle = new Label { Text = "", Dock = DockStyle.Top, Height = 44, Font = new Font("Segoe UI", 21f, FontStyle.Bold), ForeColor = Color.White, TextAlign = ContentAlignment.MiddleRight };
-        _lblHeroEngine = new Label { Text = "المحرك: تلقائي (Auto)", Dock = DockStyle.Top, Height = 24, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), ForeColor = _steamCyan, TextAlign = ContentAlignment.MiddleRight };
-        banner.Controls.Add(_lblHeroEngine);
-        banner.Controls.Add(_lblHeroTitle);
-        banner.Controls.Add(_lblHeroSource);
-
-        // Action strip right below banner with generous height & clean spacing
-        var actionStrip = new Panel { Dock = DockStyle.Top, Height = 64, BackColor = _card, Padding = new Padding(18, 12, 18, 12) };
-        var btnPlay = MakeButton("▶  تشغيل (Play)", OnPlayGameDirect, _emerald, Color.FromArgb(10, 20, 16), 175, 40, true, _emerald);
-        btnPlay.Dock = DockStyle.Right;
-
-        _btnFavToggle = MakeButton("☆ مفضلة", OnToggleSelectedFavorite, _cardHover, _gold, 102, 38, true);
-        _btnFavToggle.Dock = DockStyle.Right;
-
-        var btnAddMods = MakeButton("+ مودات", OnAddModsSelected, _gold, Color.FromArgb(15, 23, 42), 100, 38, true, _gold);
-        btnAddMods.Dock = DockStyle.Right;
-
-        var btnOpenGame = MakeButton("مجلد اللعبة", OnOpenGameDir, _cardHover, _text, 102, 38, false);
-        btnOpenGame.Dock = DockStyle.Right;
-
-        var btnOpenSaves = MakeButton("الحفظ Saves", OnOpenSavesDir, _cardHover, _text, 104, 38, false);
-        btnOpenSaves.Dock = DockStyle.Right;
-
-        var btnOpenMods = MakeButton("المودات Mods", OnOpenModsDir, _cardHover, _text, 104, 38, false);
-        btnOpenMods.Dock = DockStyle.Right;
-
-        actionStrip.Controls.Add(btnPlay);
-        actionStrip.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 8 });
-        actionStrip.Controls.Add(_btnFavToggle);
-        actionStrip.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 8 });
-        actionStrip.Controls.Add(btnAddMods);
-        actionStrip.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
-        actionStrip.Controls.Add(btnOpenGame);
-        actionStrip.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
-        actionStrip.Controls.Add(btnOpenSaves);
-        actionStrip.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6 });
-        actionStrip.Controls.Add(btnOpenMods);
-
-        var infoArea = new Panel { Dock = DockStyle.Fill, BackColor = _panel, Padding = new Padding(22, 16, 22, 16) };
-
-        // Details card (height 172 so all 5 child rows fit cleanly without clipping)
-        var cardDetails = MakeCard(172, new Padding(18, 12, 18, 12));
-        var lblPathTitle = new Label { Text = "مسار مجلد اللعبة:", Dock = DockStyle.Top, Height = 20, ForeColor = _muted, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleRight };
-        _lblHeroPath = new Label { Text = "---", Dock = DockStyle.Top, Height = 24, ForeColor = _steamCyan, Font = new Font("Consolas", 9.5f), TextAlign = ContentAlignment.MiddleLeft };
-        var lblExeTitle = new Label { Text = "ملف التشغيل الرئيسي:", Dock = DockStyle.Top, Height = 20, ForeColor = _muted, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleRight };
-        _lblHeroExe = new Label { Text = "---", Dock = DockStyle.Top, Height = 24, ForeColor = _text, Font = new Font("Consolas", 9.5f), TextAlign = ContentAlignment.MiddleLeft };
-
-        var statsRow = new Panel { Dock = DockStyle.Top, Height = 32, Padding = new Padding(0, 6, 0, 0) };
-        _lblHeroModsCount = new Label { Text = "عناصر مجلد Mods: 0", Dock = DockStyle.Right, Width = 230, ForeColor = _gold, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleRight };
-        _lblHeroPlays = new Label { Text = "مرات التشغيل: 0", Dock = DockStyle.Left, Width = 210, ForeColor = _emerald, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
-        statsRow.Controls.Add(_lblHeroModsCount);
-        statsRow.Controls.Add(_lblHeroPlays);
-
-        cardDetails.Controls.Add(statsRow);
-        cardDetails.Controls.Add(_lblHeroExe);
-        cardDetails.Controls.Add(lblExeTitle);
-        cardDetails.Controls.Add(_lblHeroPath);
-        cardDetails.Controls.Add(lblPathTitle);
-
-        // Notes card (height 102 with label + textbox)
-        var notesCard = MakeCard(102, new Padding(18, 10, 18, 12));
-        var lblNotesTitle = new Label { Text = "ملاحظات اللعبة:", Dock = DockStyle.Top, Height = 22, ForeColor = _muted, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleRight };
-        _txtGameNotes = new TextBox
-        {
-            Dock = DockStyle.Fill,
-            Multiline = true,
-            BackColor = _bg,
-            ForeColor = _text,
-            BorderStyle = BorderStyle.FixedSingle,
-            PlaceholderText = "اكتب ملاحظاتك أو إعداداتك الخاصة بهذه اللعبة..."
-        };
-        _txtGameNotes.TextChanged += (_, _) =>
-        {
-            if (_selectedLibraryGame != null)
-            {
-                _selectedLibraryGame.Notes = _txtGameNotes.Text;
-                GameEngine.UpsertSavedGame(_selectedLibraryGame);
-            }
-        };
-        notesCard.Controls.Add(_txtGameNotes);
-        notesCard.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 4 });
-        notesCard.Controls.Add(lblNotesTitle);
-
-        // Operations buttons row
-        var opsRow = new Panel { Dock = DockStyle.Top, Height = 54, Padding = new Padding(0, 12, 0, 0) };
-        var btnCleanTrackers = MakeButton("تنظيف التتبع والصلاحيات", OnHardenSelected, _steamBlue, Color.White, 195, 38, true, _steamCyan);
-        btnCleanTrackers.Dock = DockStyle.Right;
-
-        var btnZip = MakeButton("تصدير ZIP", OnExportZipSelected, _gold, Color.FromArgb(15, 23, 42), 130, 38, true, _gold);
-        btnZip.Dock = DockStyle.Right;
-
-        var btnRemoveGame = MakeButton("إزالة من المكتبة", OnRemoveSelectedFromLibrary, _cardHover, _rose, 145, 38, true, _rose);
-        btnRemoveGame.Dock = DockStyle.Left;
-
-        opsRow.Controls.Add(btnCleanTrackers);
-        opsRow.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 8 });
-        opsRow.Controls.Add(btnZip);
-        opsRow.Controls.Add(btnRemoveGame);
-
-        infoArea.Controls.Add(opsRow);
-        infoArea.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 10 });
-        infoArea.Controls.Add(notesCard);
-        infoArea.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 10 });
-        infoArea.Controls.Add(cardDetails);
-
-        _libShowcasePanel.Controls.Add(infoArea);
-        _libShowcasePanel.Controls.Add(actionStrip);
-        _libShowcasePanel.Controls.Add(banner);
-
-        rightHost.Controls.Add(_libShowcasePanel);
-        rightHost.Controls.Add(_libEmptyPanel);
-
-        _viewLibrary.Controls.Add(rightHost);
-        _viewLibrary.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 12 });
-        _viewLibrary.Controls.Add(sidebar);
-    }
-
-    private void BuildStoreView()
-    {
-        _viewStore = new Panel { Dock = DockStyle.Fill, BackColor = _bg };
-
-        var sidebar = new Panel { Dock = DockStyle.Right, Width = 330, BackColor = _panel, Padding = new Padding(14) };
-        sidebar.Paint += (_, e) =>
-        {
-            using var pen = new Pen(_border, 1f);
-            e.Graphics.DrawRectangle(pen, 0, 0, sidebar.Width - 1, sidebar.Height - 1);
-        };
-
-        var lblHeader = new Label { Text = "الألعاب والمجلدات المكتشفة", Dock = DockStyle.Top, Height = 32, Font = new Font("Segoe UI", 11f, FontStyle.Bold), ForeColor = Color.White, TextAlign = ContentAlignment.MiddleRight };
-        _txtSearchDetected = new TextBox { Dock = DockStyle.Top, Height = 32, BackColor = _bg, ForeColor = _text, BorderStyle = BorderStyle.FixedSingle, PlaceholderText = "ابحث عن لعبة أو مجلد..." };
-        _txtSearchDetected.TextChanged += (_, _) => ApplyDetectedFilter();
-
-        _lstDetected = new ListBox
-        {
-            Dock = DockStyle.Fill,
-            BackColor = _card,
-            ForeColor = _text,
-            BorderStyle = BorderStyle.None,
-            Font = new Font("Segoe UI", 10f),
-            ItemHeight = 38,
-            DrawMode = DrawMode.OwnerDrawFixed,
-            IntegralHeight = false
-        };
-        _lstDetected.DrawItem += (_, e) =>
-        {
-            if (e.Index < 0 || e.Index >= _filteredDetectedGames.Count) return;
-            var item = _filteredDetectedGames[e.Index];
-            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-            using var bgBrush = new SolidBrush(selected ? _steamBlue : (e.Index % 2 == 0 ? _card : Color.FromArgb(22, 30, 47)));
-            e.Graphics.FillRectangle(bgBrush, e.Bounds);
-
-            string tag = item.IsSteam ? "◆ [Steam] " : "[" + item.Source + "] ";
-            Color textCol = selected ? Color.White : (item.IsSteam ? _steamCyan : _text);
-            TextRenderer.DrawText(
-                e.Graphics,
-                tag + item.Name,
-                new Font(e.Font ?? Font, selected || item.IsSteam ? FontStyle.Bold : FontStyle.Regular),
-                new Rectangle(e.Bounds.X + 10, e.Bounds.Y + 4, e.Bounds.Width - 20, e.Bounds.Height - 8),
-                textCol,
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
-            );
-        };
-        _lstDetected.SelectedIndexChanged += (_, _) => { int idx = _lstDetected.SelectedIndex; if (idx >= 0 && idx < _filteredDetectedGames.Count) SelectDetectedGame(_filteredDetectedGames[idx]); };
-
-        sidebar.Controls.Add(_lstDetected);
-        sidebar.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 8 });
-        sidebar.Controls.Add(_txtSearchDetected);
-        sidebar.Controls.Add(lblHeader);
-
-        var rightPane = new Panel { Dock = DockStyle.Fill, BackColor = _panel, Padding = new Padding(24) };
-        rightPane.Paint += (_, e) =>
-        {
-            using var pen = new Pen(_border, 1f);
-            e.Graphics.DrawRectangle(pen, 0, 0, rightPane.Width - 1, rightPane.Height - 1);
-        };
-
-        var cardInfo = MakeCard(182, new Padding(20, 14, 20, 14));
-        _lblAddSource = new Label { Text = "المصدر: ---", Dock = DockStyle.Top, Height = 22, Font = new Font("Segoe UI", 9f, FontStyle.Bold), ForeColor = _gold, TextAlign = ContentAlignment.MiddleRight };
-        _lblAddTitle = new Label { Text = "اختر لعبة لإضافتها إلى المكتبة", Dock = DockStyle.Top, Height = 36, Font = new Font("Segoe UI", 16.5f, FontStyle.Bold), ForeColor = Color.White, TextAlign = ContentAlignment.MiddleRight };
-        var lblSrcPathTitle = new Label { Text = "مسار اللعبة الحالي:", Dock = DockStyle.Top, Height = 20, ForeColor = _muted, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleRight };
-        _lblAddPath = new Label { Text = "---", Dock = DockStyle.Top, Height = 24, ForeColor = _steamCyan, Font = new Font("Consolas", 9.5f), TextAlign = ContentAlignment.MiddleLeft };
-        var lblSrcExeTitle = new Label { Text = "ملف التشغيل:", Dock = DockStyle.Top, Height = 20, ForeColor = _muted, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleRight };
-        _lblAddExe = new Label { Text = "---", Dock = DockStyle.Top, Height = 24, ForeColor = _text, Font = new Font("Consolas", 9.5f), TextAlign = ContentAlignment.MiddleLeft };
-
-        cardInfo.Controls.Add(_lblAddExe);
-        cardInfo.Controls.Add(lblSrcExeTitle);
-        cardInfo.Controls.Add(_lblAddPath);
-        cardInfo.Controls.Add(lblSrcPathTitle);
-        cardInfo.Controls.Add(_lblAddTitle);
-        cardInfo.Controls.Add(_lblAddSource);
-
-        var buttonsPanel = new Panel { Dock = DockStyle.Top, Height = 174, Padding = new Padding(0, 14, 0, 0) };
-
-        var btnAddZipStore = MakeButton(
-            "إضافة لعبة من ملف ZIP (فك تلقائي)",
-            OnAddGameFromZip,
-            _gold, Color.FromArgb(15, 23, 42), 0, 44, true, _gold
-        );
-        btnAddZipStore.Dock = DockStyle.Top;
-
-        var btnMoveToBilhub = MakeButton(
-            "إضافة إلى المكتبة وحذف النسخة الأصلية",
-            (_, _) => AddDetectedGameToBilhub(deleteOriginal: true),
-            _steamBlue, Color.White, 0, 46, true, _steamCyan
-        );
-        btnMoveToBilhub.Dock = DockStyle.Top;
-
-        var btnCopyToBilhub = MakeButton(
-            "إضافة نسخة إلى المكتبة مع الإبقاء على الأصلية",
-            (_, _) => AddDetectedGameToBilhub(deleteOriginal: false),
-            _emerald, Color.FromArgb(10, 20, 16), 0, 46, true, _emerald
-        );
-        btnCopyToBilhub.Dock = DockStyle.Top;
-
-        buttonsPanel.Controls.Add(btnCopyToBilhub);
-        buttonsPanel.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 8 });
-        buttonsPanel.Controls.Add(btnMoveToBilhub);
-        buttonsPanel.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 8 });
-        buttonsPanel.Controls.Add(btnAddZipStore);
-
-        rightPane.Controls.Add(buttonsPanel);
-        rightPane.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 12 });
-        rightPane.Controls.Add(cardInfo);
-
-        _viewStore.Controls.Add(rightPane);
-        _viewStore.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 12 });
-        _viewStore.Controls.Add(sidebar);
-    }
-
-    private void BuildSettingsView()
-    {
-        _viewSettings = new Panel { Dock = DockStyle.Fill, BackColor = _panel, Padding = new Padding(24) };
-        _viewSettings.Paint += (_, e) =>
-        {
-            using var pen = new Pen(_border, 1f);
-            e.Graphics.DrawRectangle(pen, 0, 0, _viewSettings.Width - 1, _viewSettings.Height - 1);
-        };
-
-        var lblHeader = new Label
-        {
-            Text = "إعدادات اللعبة المحددة",
-            Dock = DockStyle.Top,
-            Height = 36,
-            Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
-            ForeColor = Color.White,
-            TextAlign = ContentAlignment.MiddleRight
-        };
-
-        var cardGame = MakeCard(88, new Padding(18, 12, 18, 12));
-        _lblSettingsGameName = new Label
-        {
-            Text = "اللعبة المحددة: لا توجد لعبة محددة",
-            Dock = DockStyle.Top,
-            Height = 28,
-            Font = new Font("Segoe UI", 11f, FontStyle.Bold),
-            ForeColor = _gold,
-            TextAlign = ContentAlignment.MiddleRight
-        };
-        _lblSettingsGamePath = new Label
-        {
-            Text = "المسار: ---",
-            Dock = DockStyle.Top,
-            Height = 24,
-            Font = new Font("Consolas", 9.5f),
+            Text = label,
+            Size = new Size(146, 32),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(35, 43, 55),
             ForeColor = _steamCyan,
-            TextAlign = ContentAlignment.MiddleLeft
+            Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+            Margin = new Padding(0, 0, 8, 6),
+            Cursor = Cursors.Hand
         };
-        cardGame.Controls.Add(_lblSettingsGamePath);
-        cardGame.Controls.Add(_lblSettingsGameName);
-
-        var cardOptions = MakeCard(292, new Padding(18, 14, 18, 14));
-
-        var rowEngine = new Panel { Dock = DockStyle.Top, Height = 38, Padding = new Padding(0, 0, 0, 6) };
-        var lblEngine = new Label { Text = "محرك التشغيل:", Dock = DockStyle.Right, Width = 160, TextAlign = ContentAlignment.MiddleRight, ForeColor = _text };
-        _cmbEngine = new ComboBox
-        {
-            Dock = DockStyle.Right,
-            Width = 250,
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            BackColor = _bg,
-            ForeColor = _text,
-            FlatStyle = FlatStyle.Flat
-        };
-        _cmbEngine.Items.AddRange(new object[]
-        {
-            "تلقائي (Auto)",
-            "تشغيل مباشر (Native)",
-            "محرك Unity",
-            "محرك Unreal",
-            "محرك Godot",
-            "محرك RPG Maker / Web",
-            "محرك Python / Ren'Py"
-        });
-        _cmbEngine.SelectedIndexChanged += (_, _) =>
-        {
-            if (_selectedLibraryGame != null && _cmbEngine.SelectedItem != null)
-            {
-                _selectedLibraryGame.EngineType = _cmbEngine.SelectedItem.ToString() ?? "تلقائي (Auto)";
-                GameEngine.UpsertSavedGame(_selectedLibraryGame);
-                _lblHeroEngine.Text = "المحرك: " + _selectedLibraryGame.EngineType;
-            }
-        };
-        rowEngine.Controls.Add(_cmbEngine);
-        rowEngine.Controls.Add(lblEngine);
-
-        var rowArgs = new Panel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(0, 0, 0, 8) };
-        var lblArgs = new Label { Text = "وسائط التشغيل (Args):", Dock = DockStyle.Right, Width = 160, TextAlign = ContentAlignment.MiddleRight, ForeColor = _text };
-        _txtLaunchArgs = new TextBox
-        {
-            Dock = DockStyle.Right,
-            Width = 340,
-            BackColor = _bg,
-            ForeColor = _text,
-            BorderStyle = BorderStyle.FixedSingle,
-            PlaceholderText = "مثال: -windowed أو اتركه فارغاً"
-        };
-        _txtLaunchArgs.TextChanged += (_, _) =>
-        {
-            if (_selectedLibraryGame != null)
-            {
-                _selectedLibraryGame.LaunchArgs = _txtLaunchArgs.Text;
-                GameEngine.UpsertSavedGame(_selectedLibraryGame);
-            }
-        };
-        rowArgs.Controls.Add(_txtLaunchArgs);
-        rowArgs.Controls.Add(lblArgs);
-
-        _chkHighPriority = new CheckBox
-        {
-            Text = "رفع أولوية المعالج للعبة تلقائياً أثناء التشغيل",
-            Dock = DockStyle.Top,
-            Height = 30,
-            Checked = true,
-            ForeColor = _emerald,
-            Font = new Font("Segoe UI", 9.5f)
-        };
-        _chkHighPriority.CheckedChanged += (_, _) =>
-        {
-            if (_selectedLibraryGame != null)
-            {
-                _selectedLibraryGame.HighPriority = _chkHighPriority.Checked;
-                GameEngine.UpsertSavedGame(_selectedLibraryGame);
-            }
-        };
-
-        _chkAutoFallback = new CheckBox
-        {
-            Text = "البحث التلقائي عن ملف تشغيل بديل داخل المجلد إذا فشل الملف الأساسي",
-            Dock = DockStyle.Top,
-            Height = 30,
-            Checked = true,
-            ForeColor = _text,
-            Font = new Font("Segoe UI", 9.5f)
-        };
-        _chkAutoFallback.CheckedChanged += (_, _) =>
-        {
-            if (_selectedLibraryGame != null)
-            {
-                _selectedLibraryGame.AutoFallbackSearch = _chkAutoFallback.Checked;
-                GameEngine.UpsertSavedGame(_selectedLibraryGame);
-            }
-        };
-
-        var buttonsRow = new Panel { Dock = DockStyle.Top, Height = 56, Padding = new Padding(0, 14, 0, 0) };
-        var btnStripSteam = MakeButton("تنظيف التتبع والصلاحيات", OnHardenSelected, _steamBlue, Color.White, 200, 38, true, _steamCyan);
-        btnStripSteam.Dock = DockStyle.Right;
-
-        var btnAddModsSettings = MakeButton("+ إضافة مودات", OnAddModsSelected, _gold, Color.FromArgb(15, 23, 42), 145, 38, true, _gold);
-        btnAddModsSettings.Dock = DockStyle.Right;
-
-        var btnExportZipSettings = MakeButton("تصدير ZIP", OnExportZipSelected, _cardHover, _text, 135, 38, true);
-        btnExportZipSettings.Dock = DockStyle.Right;
-
-        buttonsRow.Controls.Add(btnStripSteam);
-        buttonsRow.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 8 });
-        buttonsRow.Controls.Add(btnAddModsSettings);
-        buttonsRow.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 8 });
-        buttonsRow.Controls.Add(btnExportZipSettings);
-
-        cardOptions.Controls.Add(buttonsRow);
-        cardOptions.Controls.Add(_chkAutoFallback);
-        cardOptions.Controls.Add(_chkHighPriority);
-        cardOptions.Controls.Add(rowArgs);
-        cardOptions.Controls.Add(rowEngine);
-
-        _viewSettings.Controls.Add(cardOptions);
-        _viewSettings.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 12 });
-        _viewSettings.Controls.Add(cardGame);
-        _viewSettings.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 10 });
-        _viewSettings.Controls.Add(lblHeader);
+        b.FlatAppearance.BorderColor = Color.FromArgb(58, 72, 92);
+        b.FlatAppearance.BorderSize = 1;
+        b.Click += (_, _) => onClick();
+        _addonsPanel.Controls.Add(b);
     }
 
-    private void BuildLogView()
+    private void OnAnimationTick()
     {
-        _viewLog = new Panel { Dock = DockStyle.Fill, BackColor = _panel, Padding = new Padding(20) };
-        _viewLog.Paint += (_, e) =>
+        _animPhase += 0.055;
+        if (_animPhase > Math.PI * 200.0) _animPhase = 0.0;
+
+        // Smoothly ease tab underline toward active tab
+        int targetX = _activeTab == "STORE" ? _lblTabStore.Left
+            : (_activeTab == "SETTINGS" ? _lblTabSettings.Left : _lblTabLibrary.Left);
+        int targetW = _activeTab == "STORE" ? _lblTabStore.Width
+            : (_activeTab == "SETTINGS" ? _lblTabSettings.Width : _lblTabLibrary.Width);
+
+        int newX = _tabUnderline.Left + (int)Math.Round((targetX - _tabUnderline.Left) * 0.28);
+        int newW = _tabUnderline.Width + (int)Math.Round((targetW - _tabUnderline.Width) * 0.28);
+        _tabUnderline.SetBounds(newX, _tabUnderline.Top, Math.Max(40, newW), _tabUnderline.Height);
+
+        // Ease slide transition when switching items/tabs
+        if (Math.Abs(_slideOffset) > 0.2f)
+            _slideOffset *= 0.76f;
+        else
+            _slideOffset = 0.0f;
+
+        RenderHeroBannerFrame();
+    }
+
+    private void RenderHeroBannerFrame()
+    {
+        if (!_heroBanner.IsHandleCreated || _heroBanner.Width < 100 || _heroBanner.Height < 80)
+            return;
+
+        string badge;
+        string title;
+        string subtitle;
+        Image iconImg = _appIconImage;
+
+        if (_activeTab == "SETTINGS")
         {
-            using var pen = new Pen(_border, 1f);
-            e.Graphics.DrawRectangle(pen, 0, 0, _viewLog.Width - 1, _viewLog.Height - 1);
-        };
+            badge = "SETTINGS & ENGINE CONTROL";
+            title = "Launcher Settings & Engine";
+            subtitle = $"{_save.Settings.EngineMode}  •  Add-ons: {_save.Settings.ActiveAddonProfile}";
+        }
+        else if (_activeTab == "STORE")
+        {
+            var g = _selectedGame ?? _storeCatalog.FirstOrDefault();
+            badge = g?.IsDelistedFromSteam == true
+                ? "DELISTED FROM STEAM  •  BILHUB STORE"
+                : $"BILHUB STORE  •  {(g?.Source ?? "CATALOG").ToUpperInvariant()}";
+            title = g?.Name ?? "Bilhub Smart Store";
+            subtitle = g != null
+                ? $"{g.Tagline}  [{g.Platform}]"
+                : "Steam, Rockstar & Delisted Steam games in one smart store";
+            if (g != null && File.Exists(g.ExePath))
+            {
+                using var ic = VisualEngine.ExtractIconForFileOrDefault(g.ExePath);
+                iconImg = ic.ToBitmap();
+            }
+        }
+        else
+        {
+            var g = _selectedGame;
+            badge = g != null ? $"LIBRARY  •  {g.Source.ToUpperInvariant()}" : "LIBRARY  •  EXE BACKDROP";
+            title = g?.Name ?? "BILHUB LIBRARY";
+            subtitle = g != null
+                ? $"{g.Tagline}  •  {g.SmartNote}"
+                : "Steam-style library with EXE icon backdrop & smart engine";
+            if (g != null && File.Exists(g.ExePath))
+            {
+                using var ic = VisualEngine.ExtractIconForFileOrDefault(g.ExePath);
+                iconImg = ic.ToBitmap();
+            }
+        }
 
-        var topRow = new Panel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(0, 0, 0, 8) };
-        var lblLogTitle = new Label { Text = "سجل العمليات", Dock = DockStyle.Right, Width = 180, Font = new Font("Segoe UI", 11f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleRight };
-        var btnClear = MakeButton("مسح السجل", (_, _) => _rtbLog.Clear(), _cardHover, _text, 115, 32, false);
-        btnClear.Dock = DockStyle.Left;
-        topRow.Controls.Add(lblLogTitle);
-        topRow.Controls.Add(btnClear);
+        string key = $"{badge}|{title}|{subtitle}|{_heroBanner.Width}|{_heroBanner.Height}|{(int)(_animPhase * 12)}|{(int)_slideOffset}";
+        if (key == _lastBannerKey && _currentBannerBmp != null) return;
+        _lastBannerKey = key;
 
-        _rtbLog = new RichTextBox { Dock = DockStyle.Fill, BackColor = _bg, ForeColor = _text, ReadOnly = true, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Segoe UI", 9.5f) };
-        _viewLog.Controls.Add(_rtbLog);
-        _viewLog.Controls.Add(topRow);
+        var nextBmp = VisualEngine.BuildAnimatedHeroBanner(
+            _heroBanner.Width,
+            _heroBanner.Height,
+            badge,
+            title,
+            subtitle,
+            iconImg,
+            _animPhase,
+            _slideOffset
+        );
+
+        var old = _currentBannerBmp;
+        _currentBannerBmp = nextBmp;
+        _heroBanner.Image = _currentBannerBmp;
+        old?.Dispose();
     }
 
     private void SwitchTab(string tab)
     {
-        _viewLibrary.Visible = tab == "library";
-        _viewStore.Visible = tab == "store";
-        _viewSettings.Visible = tab == "settings";
-        _viewLog.Visible = tab == "log";
+        _activeTab = tab;
+        _slideOffset = 34f;
 
-        _btnTabLib.BackColor = tab == "library" ? _steamBlue : _card;
-        _btnTabStore.BackColor = tab == "store" ? _steamBlue : _card;
-        _btnTabSettings.BackColor = tab == "settings" ? _steamBlue : _card;
-        _btnTabLog.BackColor = tab == "log" ? _steamBlue : _card;
+        _lblTabStore.ForeColor = tab == "STORE" ? _steamCyan : _textBright;
+        _lblTabLibrary.ForeColor = tab == "LIBRARY" ? _steamCyan : _textBright;
+        _lblTabSettings.ForeColor = tab == "SETTINGS" ? _steamCyan : _textBright;
 
-        SyncSelectedGameUi();
-    }
-
-    private void Log(string arMessage, string enDetail = "")
-    {
-        if (_rtbLog.InvokeRequired) { _rtbLog.Invoke(() => Log(arMessage, enDetail)); return; }
-        _rtbLog.SelectionStart = _rtbLog.TextLength;
-        _rtbLog.SelectionAlignment = HorizontalAlignment.Right;
-        _rtbLog.SelectionColor = _text;
-        _rtbLog.AppendText("• " + arMessage + "\n");
-        if (!string.IsNullOrWhiteSpace(enDetail))
+        if (tab == "STORE")
         {
-            _rtbLog.SelectionStart = _rtbLog.TextLength;
-            _rtbLog.SelectionAlignment = HorizontalAlignment.Left;
-            _rtbLog.SelectionColor = _steamCyan;
-            _rtbLog.AppendText(enDetail + "\n");
+            _lblCategoryHeader.Text = $"▾  STORE ({_storeFilter.ToUpperInvariant()})";
+            _selectedGame = _storeCatalog.FirstOrDefault(g => MatchesStoreFilter(g)) ?? _storeCatalog.FirstOrDefault();
         }
-        _rtbLog.SelectionAlignment = HorizontalAlignment.Right;
-        _rtbLog.ScrollToCaret();
-    }
-
-    private void RefreshAllLists()
-    {
-        _libraryGames = GameEngine.ScanBilhubLibraryGames();
-        _detectedGames = GameEngine.ScanLocalFoldersForImport();
-        ApplyLibraryFilter();
-        ApplyDetectedFilter();
-        Log("تم تحديث القوائم (" + _libraryGames.Count + " في المكتبة | " + _detectedGames.Count + " في المتجر)");
-    }
-
-    private void ClearLibrarySelection()
-    {
-        _selectedLibraryGame = null;
-        _libShowcasePanel.Visible = false;
-        _libEmptyPanel.Visible = true;
-        SyncSelectedGameUi();
-    }
-
-    private void OnToggleFavoritesFilter(object? sender, EventArgs e)
-    {
-        _onlyFavoritesFilter = !_onlyFavoritesFilter;
-        _btnFavFilter.BackColor = _onlyFavoritesFilter ? _gold : _card;
-        _btnFavFilter.ForeColor = _onlyFavoritesFilter ? Color.FromArgb(15, 23, 42) : _muted;
-        ApplyLibraryFilter();
-    }
-
-    private void OnToggleSelectedFavorite(object? sender, EventArgs e)
-    {
-        if (_selectedLibraryGame == null) return;
-        _selectedLibraryGame.Favorite = !_selectedLibraryGame.Favorite;
-        GameEngine.UpsertSavedGame(_selectedLibraryGame);
-        UpdateFavoriteButtonLabel();
-        _lstLibrary.Invalidate();
-    }
-
-    private void UpdateFavoriteButtonLabel()
-    {
-        if (_selectedLibraryGame == null) return;
-        _btnFavToggle.Text = _selectedLibraryGame.Favorite ? "★ مفضلة" : "☆ مفضلة";
-    }
-
-    private void ApplyLibraryFilter()
-    {
-        string q = _txtSearchLib.Text.Trim();
-        var baseList = _libraryGames.AsEnumerable();
-        if (_onlyFavoritesFilter)
-            baseList = baseList.Where(g => g.Favorite);
-        if (!string.IsNullOrWhiteSpace(q))
-            baseList = baseList.Where(g => g.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || g.Path.Contains(q, StringComparison.OrdinalIgnoreCase));
-
-        _filteredLibraryGames = baseList.ToList();
-
-        _lstLibrary.Items.Clear();
-        foreach (var g in _filteredLibraryGames)
-            _lstLibrary.Items.Add(g.Name);
-
-        if (_filteredLibraryGames.Count > 0)
+        else if (tab == "SETTINGS")
         {
-            _lstLibrary.SelectedIndex = 0;
-            SelectLibraryGame(_filteredLibraryGames[0]);
+            _lblCategoryHeader.Text = "▾  SETTINGS & ENGINE MODULES";
         }
         else
         {
-            ClearLibrarySelection();
+            _lblCategoryHeader.Text = "▾  UNCATEGORIZED";
+            if (_selectedGame == null || _selectedGame.InStore && string.IsNullOrWhiteSpace(_selectedGame.ExePath))
+                _selectedGame = _libraryGames.FirstOrDefault();
         }
+
+        RefreshList();
+        SyncActionBarAndCard();
     }
 
-    private void ApplyDetectedFilter()
+    private bool MatchesStoreFilter(GameItem g)
     {
-        string q = _txtSearchDetected.Text.Trim();
-        _filteredDetectedGames = string.IsNullOrWhiteSpace(q)
-            ? new List<GameEntry>(_detectedGames)
-            : _detectedGames.Where(g => g.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || g.Source.Contains(q, StringComparison.OrdinalIgnoreCase) || g.Path.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
-
-        _lstDetected.Items.Clear();
-        foreach (var g in _filteredDetectedGames)
-            _lstDetected.Items.Add("[" + g.Source + "] " + g.Name);
-
-        if (_filteredDetectedGames.Count > 0)
+        return _storeFilter switch
         {
-            _lstDetected.SelectedIndex = 0;
-            SelectDetectedGame(_filteredDetectedGames[0]);
+            "Steam" => string.Equals(g.Source, "Steam", StringComparison.OrdinalIgnoreCase),
+            "Rockstar" => string.Equals(g.Source, "Rockstar", StringComparison.OrdinalIgnoreCase),
+            "Delisted Steam" => g.IsDelistedFromSteam || g.Source.Contains("Delisted", StringComparison.OrdinalIgnoreCase),
+            _ => true
+        };
+    }
+
+    private void ReloadAll()
+    {
+        _libraryGames.Clear();
+        _storeCatalog.Clear();
+
+        var libMap = new Dictionary<string, GameItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in _save.Library)
+        {
+            if (!string.IsNullOrWhiteSpace(item.Name))
+                libMap[item.Name] = item;
+        }
+
+        foreach (var detected in DataAndCatalogService.ScanLocalGames())
+        {
+            if (!libMap.TryGetValue(detected.Name, out var existing))
+            {
+                libMap[detected.Name] = detected;
+            }
+            else
+            {
+                existing.FolderPath = string.IsNullOrWhiteSpace(existing.FolderPath) ? detected.FolderPath : existing.FolderPath;
+                existing.ExePath = string.IsNullOrWhiteSpace(existing.ExePath) ? detected.ExePath : existing.ExePath;
+                existing.SizeLabel = detected.SizeLabel;
+                existing.IsInstalled = true;
+            }
+        }
+
+        _libraryGames.AddRange(libMap.Values.OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase));
+
+        foreach (var builtIn in DataAndCatalogService.GetBuiltInStoreCatalog())
+            _storeCatalog.Add(builtIn);
+
+        foreach (var custom in _save.CustomStoreItems)
+        {
+            if (!_storeCatalog.Any(x => string.Equals(x.Name, custom.Name, StringComparison.OrdinalIgnoreCase)))
+                _storeCatalog.Add(custom);
+        }
+
+        _save.Library = _libraryGames.ToList();
+        DataAndCatalogService.Save(_save);
+
+        if (_selectedGame == null)
+            _selectedGame = _libraryGames.FirstOrDefault() ?? _storeCatalog.FirstOrDefault();
+
+        RefreshList();
+        SyncActionBarAndCard();
+    }
+
+    private void RefreshList()
+    {
+        _lstGames.Items.Clear();
+
+        IEnumerable<GameItem> list;
+        if (_activeTab == "STORE")
+        {
+            list = _storeCatalog.Where(MatchesStoreFilter);
+        }
+        else if (_activeTab == "SETTINGS")
+        {
+            list = new List<GameItem>
+            {
+                new() { Name = "Engine & Sync Settings", Source = "Engine", Tagline = _save.Settings.EngineMode },
+                new() { Name = "Low-Spec / FPS Add-on", Source = "Add-on", Tagline = _save.Settings.LowSpecMode ? "Enabled" : "Disabled" },
+                new() { Name = "Steam Launch Protocol", Source = "Steam Link", Tagline = _save.Settings.UseSteamProtocolWhenAvailable ? "Enabled" : "Direct EXE" },
+                new() { Name = "Temp Build Auto-Cleaner", Source = "Cleaner", Tagline = _save.Settings.AutoCleanTemp ? "Enabled" : "Manual" }
+            };
         }
         else
         {
-            _selectedDetectedGame = null;
-            _lblAddSource.Text = "المصدر: ---";
-            _lblAddTitle.Text = "لم يتم العثور على ألعاب إضافية";
-            _lblAddPath.Text = "---";
-            _lblAddExe.Text = "---";
+            list = _libraryGames;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_searchQuery))
+        {
+            list = list.Where(g =>
+                g.Name.Contains(_searchQuery, StringComparison.OrdinalIgnoreCase) ||
+                g.Source.Contains(_searchQuery, StringComparison.OrdinalIgnoreCase) ||
+                g.Category.Contains(_searchQuery, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var items = list.ToList();
+        foreach (var g in items)
+            _lstGames.Items.Add(g);
+
+        if (_selectedGame != null)
+        {
+            int idx = items.FindIndex(x => string.Equals(x.Name, _selectedGame.Name, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0) _lstGames.SelectedIndex = idx;
+        }
+        else if (_lstGames.Items.Count > 0)
+        {
+            _lstGames.SelectedIndex = 0;
         }
     }
 
-    private int CountInstalledMods(string gameDir)
+    private void OnDrawGameItem(object? sender, DrawItemEventArgs e)
     {
-        try
-        {
-            string modsDir = System.IO.Path.Combine(gameDir, "Mods");
-            if (!Directory.Exists(modsDir)) return 0;
-            return Directory.EnumerateFileSystemEntries(modsDir).Count();
-        }
-        catch { return 0; }
+        if (e.Index < 0 || e.Index >= _lstGames.Items.Count) return;
+        var item = (_lstGames.Items[e.Index] as GameItem)!;
+        bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+
+        using var bg = new SolidBrush(selected ? _bgRowSelected : _bgSidebar);
+        e.Graphics.FillRectangle(bg, e.Bounds);
+
+        using var ic = VisualEngine.ExtractIconForFileOrDefault(item.ExePath);
+        using var bmp = ic.ToBitmap();
+        e.Graphics.DrawImage(bmp, new Rectangle(e.Bounds.X + 8, e.Bounds.Y + 6, 18, 18));
+
+        using var fg = new SolidBrush(selected ? Color.White : Color.FromArgb(206, 215, 224));
+        using var fnt = new Font("Segoe UI", 9.5f, selected ? FontStyle.Bold : FontStyle.Regular);
+        e.Graphics.DrawString(item.Name, fnt, fg, new RectangleF(e.Bounds.X + 32, e.Bounds.Y + 5, e.Bounds.Width - 38, 20));
     }
 
-    private void SyncSelectedGameUi()
+    private void OnItemSelected()
     {
-        if (_selectedLibraryGame == null)
+        if (_lstGames.SelectedItem is GameItem g)
         {
-            _lblSettingsGameName.Text = "اللعبة المحددة: لا توجد لعبة محددة";
-            _lblSettingsGamePath.Text = "المسار: ---";
+            _selectedGame = g;
+            _slideOffset = 22f;
+            SyncActionBarAndCard();
+        }
+    }
+
+    private void SyncActionBarAndCard()
+    {
+        if (_activeTab == "SETTINGS")
+        {
+            _btnPrimary.Text = "⚙  TOGGLE FPS ADD-ON";
+            _btnPrimary.BackColor = _steamBlue;
+            _btnStoreOrSteam.Text = "Clean Temp Files";
+
+            _lblStat1Title.Text = "ENGINE";
+            _lblStat1Val.Text = "Smart v2.4";
+            _lblStat2Title.Text = "FPS ADD-ON";
+            _lblStat2Val.Text = _save.Settings.LowSpecMode ? "ON" : "OFF";
+            _lblStat3Title.Text = "STEAM LINK";
+            _lblStat3Val.Text = _save.Settings.UseSteamProtocolWhenAvailable ? "ON" : "OFF";
+            _lblStat4Title.Text = "AUTO CLEAN";
+            _lblStat4Val.Text = _save.Settings.AutoCleanTemp ? "ON" : "OFF";
+
+            _lblCardTitle.Text = "SETTINGS, ENGINE & ADD-ONS CONTROL";
+            _lblCardBody.Text =
+                $"• Engine: {_save.Settings.EngineMode}\n" +
+                $"• Active Add-ons: {_save.Settings.ActiveAddonProfile}\n" +
+                $"• Use the buttons below or in SETTINGS to toggle FPS/Mod add-ons, Steam launch link, or clean temporary build folders.";
+            RenderHeroBannerFrame();
             return;
         }
-        _lblSettingsGameName.Text = "اللعبة المحددة: " + _selectedLibraryGame.Name;
-        _lblSettingsGamePath.Text = _selectedLibraryGame.Path;
-        _chkHighPriority.Checked = _selectedLibraryGame.HighPriority;
-        _chkAutoFallback.Checked = _selectedLibraryGame.AutoFallbackSearch;
-        _txtLaunchArgs.Text = _selectedLibraryGame.LaunchArgs;
-        _txtGameNotes.Text = _selectedLibraryGame.Notes;
-        _lblHeroModsCount.Text = "عناصر مجلد Mods: " + CountInstalledMods(_selectedLibraryGame.Path);
-        _lblHeroPlays.Text = "مرات التشغيل: " + _selectedLibraryGame.PlayCount;
-        UpdateFavoriteButtonLabel();
 
-        string eng = string.IsNullOrWhiteSpace(_selectedLibraryGame.EngineType) ? "تلقائي (Auto)" : _selectedLibraryGame.EngineType;
-        int idx = _cmbEngine.Items.IndexOf(eng);
-        _cmbEngine.SelectedIndex = idx >= 0 ? idx : 0;
-        _lblHeroEngine.Text = "المحرك: " + (_cmbEngine.SelectedItem?.ToString() ?? eng);
-    }
-
-    private void SelectLibraryGame(GameEntry game)
-    {
-        _selectedLibraryGame = game;
-        _libEmptyPanel.Visible = false;
-        _libShowcasePanel.Visible = true;
-        _lblHeroSource.Text = "بيل هاب قيمز";
-        _lblHeroTitle.Text = game.Name;
-        _lblHeroPath.Text = game.Path;
-        _lblHeroExe.Text = string.IsNullOrWhiteSpace(game.Exe) ? "---" : game.Exe;
-        SyncSelectedGameUi();
-    }
-
-    private void SelectDetectedGame(GameEntry game)
-    {
-        _selectedDetectedGame = game;
-        _lblAddSource.Text = "المصدر: " + game.Source;
-        _lblAddTitle.Text = game.Name;
-        _lblAddPath.Text = game.Path;
-        _lblAddExe.Text = string.IsNullOrWhiteSpace(game.Exe) ? "---" : game.Exe;
-    }
-
-    private async void OnPlayGameDirect(object? sender, EventArgs e)
-    {
-        if (_selectedLibraryGame == null) return;
-        var game = _selectedLibraryGame;
-
-        GameEngine.HardenAndCleanGameDirectory(game.Path, Log);
-        var (savesDir, modsDir) = GameEngine.PrepareSavesAndMods(game.Path, Log);
-
-        string primaryExe = game.Exe;
-        if (string.IsNullOrWhiteSpace(primaryExe) || !File.Exists(primaryExe))
-            primaryExe = GameEngine.PickMainExe(game.Path);
-
-        if (string.IsNullOrWhiteSpace(primaryExe) || !File.Exists(primaryExe))
+        if (_activeTab == "STORE" && _selectedGame != null)
         {
-            MessageBox.Show("لم يتم العثور على ملف تشغيل صالح داخل مجلد اللعبة.", "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _btnPrimary.Text = "+  ADD TO LIBRARY";
+            _btnPrimary.BackColor = Color.FromArgb(76, 145, 34);
+            _btnStoreOrSteam.Text = _selectedGame.KeepInSteam ? "Keep in Steam" : "Move to Library";
+
+            _lblStat1Title.Text = "SOURCE";
+            _lblStat1Val.Text = _selectedGame.Source;
+            _lblStat2Title.Text = "SIZE / PRICE";
+            _lblStat2Val.Text = $"{_selectedGame.SizeLabel} ({_selectedGame.PriceLabel})";
+            _lblStat3Title.Text = "STEAM STATUS";
+            _lblStat3Val.Text = _selectedGame.IsDelistedFromSteam ? "Removed / Store" : (_selectedGame.KeepInSteam ? "Keep in Steam" : "Store Ready");
+            _lblStat4Title.Text = "RATING";
+            _lblStat4Val.Text = _selectedGame.RatingLabel;
+
+            _lblCardTitle.Text = "BILHUB STORE — STEAM, ROCKSTAR & DELISTED STEAM TITLES";
+            _lblCardBody.Text =
+                $"• Title: {_selectedGame.Name}  |  Platform: {_selectedGame.Platform}\n" +
+                $"• Note: {_selectedGame.SmartNote}\n" +
+                $"• Choose '+ ADD TO LIBRARY' to pin it in your library, or 'Keep in Steam' to preserve Steam launch behavior.";
+            RenderHeroBannerFrame();
             return;
         }
 
-        var candidates = new List<string> { primaryExe };
-        if (game.AutoFallbackSearch)
+        var gItem = _selectedGame;
+        bool hasExe = gItem != null && !string.IsNullOrWhiteSpace(gItem.ExePath) && File.Exists(gItem.ExePath);
+
+        _btnPrimary.Text = hasExe ? "▶  PLAY" : "+  ADD EXE/ZIP";
+        _btnPrimary.BackColor = hasExe ? Color.FromArgb(92, 166, 28) : _steamBlue;
+        _btnStoreOrSteam.Text = gItem?.KeepInSteam == true ? "Keep in Steam" : "Add to Store";
+
+        _lblStat1Title.Text = "SOURCE";
+        _lblStat1Val.Text = gItem?.Source ?? "Local";
+        _lblStat2Title.Text = "SIZE";
+        _lblStat2Val.Text = gItem?.SizeLabel ?? "—";
+        _lblStat3Title.Text = "PLAY TIME";
+        _lblStat3Val.Text = $"{gItem?.PlayMinutes ?? 0} mins";
+        _lblStat4Title.Text = "ENGINE";
+        _lblStat4Val.Text = _save.Settings.LowSpecMode ? "FPS Boost ON" : "Standard";
+
+        _lblCardTitle.Text = "LIBRARY & SMART ADD-ONS";
+        _lblCardBody.Text = gItem != null
+            ? $"• Executable: {(hasExe ? gItem.ExePath : "Not linked yet — click + ADD EXE/ZIP to attach")}\n" +
+              $"• Smart Note: {gItem.SmartNote}\n" +
+              $"• Recent: {(_save.RecentLog.LastOrDefault() ?? "Ready")}"
+            : "• No games in library yet. Click '+ Add a Game' or open STORE.";
+
+        RenderHeroBannerFrame();
+    }
+
+    private void OnPrimaryClicked()
+    {
+        if (_activeTab == "SETTINGS")
         {
-            foreach (var c in GameEngine.FindAllLaunchableCandidates(game.Path))
-                if (!candidates.Contains(c, StringComparer.OrdinalIgnoreCase))
-                    candidates.Add(c);
+            ToggleAddon("FPS Boost Add-on");
+            return;
         }
 
-        string effectiveEngine = string.Equals(game.EngineType, "تلقائي (Auto)", StringComparison.OrdinalIgnoreCase)
-            ? GameEngine.DetectEngineName(game.Path)
-            : game.EngineType;
-
-        Log("تشغيل اللعبة (" + effectiveEngine + "): " + game.Name, primaryExe);
-
-        foreach (string candidate in candidates)
+        if (_activeTab == "STORE" && _selectedGame != null)
         {
-            var psi = GameEngine.BuildLaunchStartInfo(candidate, game.Path, savesDir, modsDir, effectiveEngine, game.LaunchArgs);
-            Process? proc = null;
+            var copy = new GameItem
+            {
+                Name = _selectedGame.Name,
+                Source = _selectedGame.Source,
+                Platform = _selectedGame.Platform,
+                SteamAppId = _selectedGame.SteamAppId,
+                Category = _selectedGame.Category,
+                SizeLabel = _selectedGame.SizeLabel,
+                PriceLabel = _selectedGame.PriceLabel,
+                RatingLabel = _selectedGame.RatingLabel,
+                Tagline = _selectedGame.Tagline,
+                SmartNote = _selectedGame.SmartNote,
+                KeepInSteam = _selectedGame.KeepInSteam,
+                IsDelistedFromSteam = _selectedGame.IsDelistedFromSteam,
+                InStore = true,
+                LastPlayed = "Added from Store"
+            };
+
+            if (!_libraryGames.Any(x => string.Equals(x.Name, copy.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                _libraryGames.Add(copy);
+                _save.Library = _libraryGames.ToList();
+                _save.RecentLog.Add($"Added '{copy.Name}' from Store to Library");
+                DataAndCatalogService.Save(_save);
+            }
+
+            SwitchTab("LIBRARY");
+            _selectedGame = _libraryGames.FirstOrDefault(x => x.Name == copy.Name);
+            RefreshList();
+            SyncActionBarAndCard();
+            return;
+        }
+
+        if (_selectedGame != null && !string.IsNullOrWhiteSpace(_selectedGame.ExePath) && File.Exists(_selectedGame.ExePath))
+        {
             try
             {
-                proc = Process.Start(psi);
-            }
-            catch (Exception ex)
-            {
-                Log("فشل تشغيل الملف: " + System.IO.Path.GetFileName(candidate), ex.Message);
-                continue;
-            }
-
-            if (proc == null) continue;
-
-            if (game.HighPriority && !psi.UseShellExecute)
-            {
-                try
+                if (_save.Settings.UseSteamProtocolWhenAvailable &&
+                    _selectedGame.KeepInSteam &&
+                    !string.IsNullOrWhiteSpace(_selectedGame.SteamAppId))
                 {
-                    if (!proc.HasExited)
-                        NativeProcessTools.SetPriorityClass(proc.Handle, NativeProcessTools.ABOVE_NORMAL_PRIORITY_CLASS);
-                }
-                catch { }
-            }
-
-            game.PlayCount++;
-            GameEngine.UpsertSavedGame(game);
-            _lblHeroPlays.Text = "مرات التشغيل: " + game.PlayCount;
-
-            if (psi.UseShellExecute)
-            {
-                Log("تم إرسال أمر التشغيل للنظام بنجاح", candidate);
-                return;
-            }
-
-            await Task.Run(async () =>
-            {
-                await Task.Delay(1400);
-                if (proc.HasExited)
-                {
-                    int code = proc.ExitCode;
-                    string desc = GameEngine.DescribeExitCode(code);
-                    if (!IsDisposed && IsHandleCreated)
-                        BeginInvoke(() => Log("إغلاق اللعبة — " + desc, candidate));
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = $"steam://rungameid/{_selectedGame.SteamAppId}",
+                        UseShellExecute = true
+                    });
                 }
                 else
                 {
-                    if (!IsDisposed && IsHandleCreated)
-                        BeginInvoke(() => Log("اللعبة قيد التشغيل الآن", game.Name));
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = _selectedGame.ExePath,
+                        WorkingDirectory = Path.GetDirectoryName(_selectedGame.ExePath) ?? Environment.CurrentDirectory,
+                        UseShellExecute = true
+                    });
                 }
-            });
 
-            if (!proc.HasExited)
-                return;
+                _selectedGame.LastPlayed = DateTime.Now.ToString("MMM dd, HH:mm");
+                _selectedGame.PlayMinutes += 5;
+                _save.RecentLog.Add($"Launched {_selectedGame.Name}");
+                DataAndCatalogService.Save(_save);
+                SyncActionBarAndCard();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "Launch Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        else
+        {
+            AddGameFromDisk();
         }
     }
 
-    private void OnAddGameFromZip(object? sender, EventArgs e)
+    private void OnStoreOrSteamActionClicked()
     {
-        using var ofd = new OpenFileDialog
+        if (_activeTab == "SETTINGS")
         {
-            Title = "اختر ملف ZIP للعبة ليتم فك ضغطه وإضافته إلى المكتبة",
-            Filter = "ZIP Archive (*.zip)|*.zip|All files (*.*)|*.*"
-        };
-        if (ofd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(ofd.FileName)) return;
-
-        SwitchTab("log");
-        try
-        {
-            string gameDir = GameEngine.ExtractZipIntoBilhubLibrary(ofd.FileName, Log);
-            string exe = GameEngine.PickMainExe(gameDir);
-
-            var entry = new GameEntry
-            {
-                Name = System.IO.Path.GetFileName(gameDir) ?? "ZipGame",
-                Path = gameDir,
-                Exe = exe,
-                EngineType = "تلقائي (Auto)",
-                Source = "بيل هاب قيمز",
-                IsSteam = false
-            };
-            GameEngine.UpsertSavedGame(entry);
-
-            RefreshAllLists();
-            SwitchTab("library");
-            int idx = _filteredLibraryGames.FindIndex(g => string.Equals(g.Path, gameDir, StringComparison.OrdinalIgnoreCase));
-            if (idx >= 0)
-            {
-                _lstLibrary.SelectedIndex = idx;
-                SelectLibraryGame(_filteredLibraryGames[idx]);
-            }
-
-            MessageBox.Show("تم فك ضغط ملف ZIP وإضافة اللعبة إلى المكتبة بنجاح:\n" + gameDir, "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
-        catch (Exception ex)
-        {
-            Log("فشل فك ضغط ملف ZIP", ex.Message);
-            MessageBox.Show(ex.Message, "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-    }
-
-    private void OnLaunchAnyFileOrScript(object? sender, EventArgs e)
-    {
-        using var ofd = new OpenFileDialog
-        {
-            Title = "اختر ملف تشغيل لعبة أو سكربت (.exe, .bat, .cmd, .py, .html, .zip)",
-            Filter = "All Supported (*.exe;*.bat;*.cmd;*.py;*.html;*.zip)|*.exe;*.bat;*.cmd;*.py;*.html;*.zip|All files (*.*)|*.*"
-        };
-        if (ofd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(ofd.FileName)) return;
-
-        string target = ofd.FileName;
-        if (string.Equals(System.IO.Path.GetExtension(target), ".zip", StringComparison.OrdinalIgnoreCase))
-        {
-            string extractedDir = GameEngine.ExtractZipIntoBilhubLibrary(target, Log);
-            string exe = GameEngine.PickMainExe(extractedDir);
-            if (!string.IsNullOrWhiteSpace(exe))
-            {
-                var (sDir, mDir) = GameEngine.PrepareSavesAndMods(extractedDir, Log);
-                var psiZip = GameEngine.BuildLaunchStartInfo(exe, extractedDir, sDir, mDir, GameEngine.DetectEngineName(extractedDir), "");
-                Process.Start(psiZip);
-            }
-            RefreshAllLists();
+            CleanTempFilesNow();
             return;
         }
 
-        string dir = System.IO.Path.GetDirectoryName(target) ?? GameEngine.GetBilhubGamesRoot();
-        var (savesDir, modsDir) = GameEngine.PrepareSavesAndMods(dir, Log);
-        string engine = GameEngine.DetectEngineName(dir);
-        var psi = GameEngine.BuildLaunchStartInfo(target, dir, savesDir, modsDir, engine, "");
+        if (_selectedGame == null) return;
 
-        try
+        if (_activeTab == "STORE")
         {
-            Process.Start(psi);
-            Log("تم تشغيل الملف/السكربت بنجاح: " + System.IO.Path.GetFileName(target), target);
-        }
-        catch (Exception ex)
-        {
-            Log("فشل تشغيل الملف", ex.Message);
-            MessageBox.Show(ex.Message, "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-    }
-
-    private void OnOpenGameDir(object? sender, EventArgs e)
-    {
-        if (_selectedLibraryGame != null && Directory.Exists(_selectedLibraryGame.Path))
-            Process.Start(new ProcessStartInfo("explorer.exe", _selectedLibraryGame.Path) { UseShellExecute = true });
-    }
-
-    private void OnOpenSavesDir(object? sender, EventArgs e)
-    {
-        if (_selectedLibraryGame == null) return;
-        var (savesDir, _) = GameEngine.PrepareSavesAndMods(_selectedLibraryGame.Path, Log);
-        Process.Start(new ProcessStartInfo("explorer.exe", savesDir) { UseShellExecute = true });
-    }
-
-    private void OnOpenModsDir(object? sender, EventArgs e)
-    {
-        if (_selectedLibraryGame == null) return;
-        var (_, modsDir) = GameEngine.PrepareSavesAndMods(_selectedLibraryGame.Path, Log);
-        Process.Start(new ProcessStartInfo("explorer.exe", modsDir) { UseShellExecute = true });
-    }
-
-    private void AddDetectedGameToBilhub(bool deleteOriginal)
-    {
-        if (_selectedDetectedGame == null)
-        {
-            MessageBox.Show("اختر لعبة من القائمة أولاً.", "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _selectedGame.KeepInSteam = !_selectedGame.KeepInSteam;
+            _save.RecentLog.Add($"{(_selectedGame.KeepInSteam ? "Kept in Steam" : "Moved to Store/Library")}: {_selectedGame.Name}");
+            DataAndCatalogService.Save(_save);
+            SyncActionBarAndCard();
+            MessageBox.Show(
+                this,
+                _selectedGame.KeepInSteam
+                    ? $"'{_selectedGame.Name}' is set to Keep in Steam."
+                    : $"'{_selectedGame.Name}' is set for Bilhub Store / Library.",
+                "Steam / Store Choice",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information
+            );
             return;
         }
 
-        SwitchTab("log");
-        string srcDir = _selectedDetectedGame.Path;
-        string folderName = System.IO.Path.GetFileName(srcDir.TrimEnd('\\', '/')) ?? _selectedDetectedGame.Name;
-        string bilhubDest = System.IO.Path.Combine(GameEngine.GetBilhubGamesRoot(), folderName);
+        // In Library: add/push selected game into Store catalog
+        AddSelectedOrNewToStore();
+    }
 
-        try
+    private void AddSelectedOrNewToStore()
+    {
+        if (_selectedGame == null) return;
+
+        var storeEntry = new GameItem
         {
-            GameEngine.CopyGameFilesToBilhubNamedFolder(srcDir, bilhubDest, Log);
-            var (savesDir, modsDir) = GameEngine.PrepareSavesAndMods(bilhubDest, Log);
+            Name = _selectedGame.Name,
+            Source = string.IsNullOrWhiteSpace(_selectedGame.Source) ? "Custom Store" : _selectedGame.Source,
+            Platform = _selectedGame.Platform,
+            ExePath = _selectedGame.ExePath,
+            FolderPath = _selectedGame.FolderPath,
+            SizeLabel = _selectedGame.SizeLabel,
+            PriceLabel = "STORE",
+            RatingLabel = "Added by User",
+            Tagline = _selectedGame.Tagline,
+            SmartNote = "Added to Bilhub Store catalog",
+            InStore = true,
+            KeepInSteam = _selectedGame.KeepInSteam
+        };
 
-            string mainExe = GameEngine.PickMainExe(bilhubDest);
-            if (string.IsNullOrWhiteSpace(mainExe) || !File.Exists(mainExe))
-            {
-                using var ofd = new OpenFileDialog { Title = "اختر ملف تشغيل اللعبة", InitialDirectory = bilhubDest, Filter = "All files (*.*)|*.*" };
-                if (ofd.ShowDialog(this) != DialogResult.OK) return;
-                mainExe = ofd.FileName;
-            }
+        if (!_storeCatalog.Any(x => string.Equals(x.Name, storeEntry.Name, StringComparison.OrdinalIgnoreCase)))
+        {
+            _storeCatalog.Add(storeEntry);
+            _save.CustomStoreItems = _storeCatalog
+                .Where(x => !DataAndCatalogService.GetBuiltInStoreCatalog().Any(b => b.Name == x.Name))
+                .ToList();
+            _save.RecentLog.Add($"Added '{storeEntry.Name}' to Store");
+            DataAndCatalogService.Save(_save);
+        }
 
-            var addedEntry = new GameEntry
-            {
-                Name = folderName,
-                Path = bilhubDest,
-                Exe = mainExe,
-                EngineType = "تلقائي (Auto)",
-                Source = "بيل هاب قيمز",
-                IsSteam = false
-            };
-            GameEngine.UpsertSavedGame(addedEntry);
+        _storeFilter = "All Store";
+        SwitchTab("STORE");
+        _selectedGame = _storeCatalog.FirstOrDefault(x => x.Name == storeEntry.Name);
+        RefreshList();
+        SyncActionBarAndCard();
+    }
 
-            if (deleteOriginal)
+    private void ToggleAddon(string addonName)
+    {
+        if (addonName.Contains("FPS"))
+            _save.Settings.LowSpecMode = !_save.Settings.LowSpecMode;
+        else
+            _save.Settings.AutoCleanTemp = !_save.Settings.AutoCleanTemp;
+
+        _save.Settings.ActiveAddonProfile =
+            $"{(_save.Settings.LowSpecMode ? "FPS Boost ON" : "FPS Boost OFF")} + {(_save.Settings.AutoCleanTemp ? "Auto Clean ON" : "Auto Clean OFF")}";
+
+        _save.RecentLog.Add($"Updated add-on: {addonName}");
+        DataAndCatalogService.Save(_save);
+        SyncActionBarAndCard();
+    }
+
+    private void ToggleSteamProtocol()
+    {
+        _save.Settings.UseSteamProtocolWhenAvailable = !_save.Settings.UseSteamProtocolWhenAvailable;
+        _save.RecentLog.Add($"Steam launch link: {(_save.Settings.UseSteamProtocolWhenAvailable ? "Enabled" : "Disabled")}");
+        DataAndCatalogService.Save(_save);
+        SyncActionBarAndCard();
+    }
+
+    private void CleanTempFilesNow()
+    {
+        int cleaned = 0;
+        string appDir = DataAndCatalogService.GetDataDir();
+        foreach (string sub in new[] { "_temp_build", "_temp_out" })
+        {
+            string full = Path.Combine(appDir, sub);
+            if (Directory.Exists(full))
             {
-                string fullSrc = System.IO.Path.GetFullPath(srcDir).TrimEnd('\\', '/');
-                string fullDst = System.IO.Path.GetFullPath(bilhubDest).TrimEnd('\\', '/');
-                if (!string.Equals(fullSrc, fullDst, StringComparison.OrdinalIgnoreCase) && Directory.Exists(fullSrc))
+                try
                 {
-                    Log("حذف النسخة الأصلية والإبقاء على نسخة بيل هاب قيمز", fullSrc);
-                    GameEngine.DeleteDirectorySafe(fullSrc);
+                    Directory.Delete(full, true);
+                    cleaned++;
                 }
+                catch { }
             }
-
-            RefreshAllLists();
-            SwitchTab("library");
-            int idx = _filteredLibraryGames.FindIndex(g => string.Equals(g.Path, bilhubDest, StringComparison.OrdinalIgnoreCase));
-            if (idx >= 0)
-            {
-                _lstLibrary.SelectedIndex = idx;
-                SelectLibraryGame(_filteredLibraryGames[idx]);
-            }
-
-            MessageBox.Show("تمت إضافة اللعبة إلى المكتبة بنجاح:\n" + bilhubDest + "\n\nSaves: " + savesDir + "\nMods: " + modsDir, "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
-        catch (Exception ex)
-        {
-            Log("حدث خطأ أثناء إضافة اللعبة", ex.Message);
-            MessageBox.Show(ex.Message, "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
+        _save.RecentLog.Add($"Cleaned {cleaned} temporary folder(s)");
+        DataAndCatalogService.Save(_save);
+        SyncActionBarAndCard();
+        MessageBox.Show(this, $"Temporary cleanup finished ({cleaned} folder(s) removed).", "Engine Cleaner", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
-    private void OnChooseCustomFolder(object? sender, EventArgs e)
+    private void AddGameFromDisk()
     {
-        using var fbd = new FolderBrowserDialog { Description = "اختر مجلد اللعبة", UseDescriptionForTitle = true };
-        if (fbd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(fbd.SelectedPath)) return;
-
-        string dir = fbd.SelectedPath;
-        string folderName = System.IO.Path.GetFileName(dir.TrimEnd('\\', '/')) ?? "Game";
-        string bilhubDest = System.IO.Path.Combine(GameEngine.GetBilhubGamesRoot(), folderName);
-
-        SwitchTab("log");
-        GameEngine.CopyGameFilesToBilhubNamedFolder(dir, bilhubDest, Log);
-        GameEngine.PrepareSavesAndMods(bilhubDest, Log);
-
-        string exe = GameEngine.PickMainExe(bilhubDest);
-        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
-        {
-            using var ofd = new OpenFileDialog { Title = "اختر ملف تشغيل اللعبة", InitialDirectory = bilhubDest, Filter = "All files (*.*)|*.*" };
-            if (ofd.ShowDialog(this) != DialogResult.OK) return;
-            exe = ofd.FileName;
-        }
-
-        var entry = new GameEntry
-        {
-            Name = folderName,
-            Path = bilhubDest,
-            Exe = exe,
-            EngineType = "تلقائي (Auto)",
-            Source = "بيل هاب قيمز",
-            IsSteam = false
-        };
-        GameEngine.UpsertSavedGame(entry);
-        RefreshAllLists();
-        SwitchTab("library");
-        int idx = _filteredLibraryGames.FindIndex(g => string.Equals(g.Path, bilhubDest, StringComparison.OrdinalIgnoreCase));
-        if (idx >= 0)
-        {
-            _lstLibrary.SelectedIndex = idx;
-            SelectLibraryGame(_filteredLibraryGames[idx]);
-        }
-    }
-
-    private void OnRemoveSelectedFromLibrary(object? sender, EventArgs e)
-    {
-        if (_selectedLibraryGame == null) return;
-        var game = _selectedLibraryGame;
-        var res = MessageBox.Show(
-            "هل تريد إزالة «" + game.Name + "» من قائمة المكتبة؟",
-            "بيل هاب قيمز",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Question
-        );
-        if (res != DialogResult.Yes) return;
-
-        GameEngine.RemoveSavedGameByPath(game.Path);
-        _libraryGames.RemoveAll(g => string.Equals(g.Path, game.Path, StringComparison.OrdinalIgnoreCase));
-        ApplyLibraryFilter();
-        Log("تمت إزالة اللعبة من قائمة المكتبة: " + game.Name);
-    }
-
-    private void OnHardenSelected(object? sender, EventArgs e)
-    {
-        if (_selectedLibraryGame == null) return;
-        SwitchTab("log");
-        int removed = GameEngine.HardenAndCleanGameDirectory(_selectedLibraryGame.Path, Log);
-        MessageBox.Show("تم تنظيف " + removed + " عنصر تتبع وضبط صلاحيات المجلد.", "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Information);
-    }
-
-    private void OnAddModsSelected(object? sender, EventArgs e)
-    {
-        if (_selectedLibraryGame == null) return;
         using var ofd = new OpenFileDialog
         {
-            Title = "اختر ملفات المودات أو أرشيف ZIP",
-            Multiselect = true,
-            Filter = "Mods & ZIP (*.zip;*.pak;*.dll;*.json;*.lua;*.mod)|*.zip;*.pak;*.dll;*.json;*.lua;*.mod|All files (*.*)|*.*"
+            Title = "Select Game Executable (.exe) or Archive (.zip)",
+            Filter = "EXE or ZIP (*.exe;*.zip)|*.exe;*.zip|All Files (*.*)|*.*"
         };
-        if (ofd.ShowDialog(this) != DialogResult.OK || ofd.FileNames.Length == 0) return;
-        SwitchTab("log");
-        string modsDir = GameEngine.InstallMods(_selectedLibraryGame.Path, ofd.FileNames, Log);
-        SyncSelectedGameUi();
-        MessageBox.Show("تم تركيب المودات في:\n" + modsDir, "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        if (ofd.ShowDialog(this) != DialogResult.OK) return;
+
+        string path = ofd.FileName;
+        string name = Path.GetFileNameWithoutExtension(path);
+
+        if (path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+        {
+            string outDir = Path.Combine(DataAndCatalogService.GetDataDir(), "InstalledGames", name);
+            Directory.CreateDirectory(outDir);
+            ZipFile.ExtractToDirectory(path, outDir, overwriteFiles: true);
+            string exe = Directory.EnumerateFiles(outDir, "*.exe", SearchOption.AllDirectories)
+                .OrderByDescending(f => new FileInfo(f).Length)
+                .FirstOrDefault() ?? "";
+
+            var item = new GameItem
+            {
+                Name = name,
+                Source = "ZIP Import",
+                Platform = "PC",
+                FolderPath = outDir,
+                ExePath = exe,
+                IsInstalled = !string.IsNullOrWhiteSpace(exe),
+                SizeLabel = "ZIP Ready",
+                LastPlayed = "Just Added",
+                Tagline = "Imported from ZIP archive"
+            };
+            UpsertLibraryGame(item);
+        }
+        else
+        {
+            var item = new GameItem
+            {
+                Name = name,
+                Source = "EXE Import",
+                Platform = "PC",
+                FolderPath = Path.GetDirectoryName(path) ?? "",
+                ExePath = path,
+                IsInstalled = true,
+                SizeLabel = $"{new FileInfo(path).Length / (1024.0 * 1024.0):0.0} MB",
+                LastPlayed = "Just Added",
+                Tagline = "Added via EXE"
+            };
+            UpsertLibraryGame(item);
+        }
     }
 
-    private void OnExportZipSelected(object? sender, EventArgs e)
+    private void UpsertLibraryGame(GameItem item)
     {
-        if (_selectedLibraryGame == null) return;
-        SwitchTab("log");
-        try
+        _libraryGames.RemoveAll(g => string.Equals(g.Name, item.Name, StringComparison.OrdinalIgnoreCase));
+        _libraryGames.Add(item);
+        _libraryGames.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+        _save.Library = _libraryGames.ToList();
+        _save.RecentLog.Add($"Added {item.Name}");
+        DataAndCatalogService.Save(_save);
+
+        SwitchTab("LIBRARY");
+        _selectedGame = item;
+        RefreshList();
+        SyncActionBarAndCard();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
         {
-            string zipPath = GameEngine.ExportGameToZip(_selectedLibraryGame.Path, Log);
-            MessageBox.Show("تم تصدير ملف ZIP:\n" + zipPath, "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            _animTimer.Stop();
+            _animTimer.Dispose();
+            _currentBannerBmp?.Dispose();
+            _appIconImage.Dispose();
+            _appIcon.Dispose();
         }
-        catch (Exception ex) { Log("فشل تصدير ZIP", ex.Message); MessageBox.Show(ex.Message, "بيل هاب قيمز", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        base.Dispose(disposing);
+    }
+}
+
+internal static class Program
+{
+    [STAThread]
+    private static void Main()
+    {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.SetHighDpiMode(HighDpiMode.SystemAware);
+        Application.Run(new SteamMainFormV2());
     }
 }
